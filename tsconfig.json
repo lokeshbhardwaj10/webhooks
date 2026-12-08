@@ -17,7 +17,6 @@
   },
   "include": [
     "src/**/*.ts",
-    "loadtest/**/*.ts",
     "scripts/**/*.ts",
     "tests/**/*.ts"
   ],

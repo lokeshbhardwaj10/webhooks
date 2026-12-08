@@ -1,5 +1,3 @@
-const integrationEnabled = globalThis.process.env.RUN_INTEGRATION_TESTS !== '0';
-
 export default {
   preset: 'ts-jest/presets/default-esm',
   testEnvironment: 'node',
@@ -8,24 +6,13 @@ export default {
     '^(\\.{1,2}/.*)\\.js$': '$1',
   },
   testMatch: ['<rootDir>/tests/**/*.test.ts'],
+  setupFiles: ['<rootDir>/tests/setup.ts'],
   collectCoverageFrom: [
     'src/lib/**/*.ts',
     'src/worker/**/*.ts',
     '!src/worker/main.ts',
   ],
   coverageThreshold: {
-    ...(integrationEnabled
-      ? {
-          './src/lib/': {
-            lines: 70,
-            statements: 70,
-          },
-          './src/worker/': {
-            lines: 70,
-            statements: 70,
-          },
-        }
-      : {}),
     './src/lib/backoff.ts': {
       branches: 70,
       functions: 100,

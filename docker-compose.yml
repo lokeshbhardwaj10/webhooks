@@ -1,4 +1,46 @@
 services:
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-webhooks}
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-24h}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PORT: 3000
+      HOST: 0.0.0.0
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-20}
+      RETRY_ATTEMPTS: ${RETRY_ATTEMPTS:-8}
+      RETRY_BASE_MS: ${RETRY_BASE_MS:-10000}
+      RETRY_MAX_MS: ${RETRY_MAX_MS:-21600000}
+    ports:
+      - '${PORT:-3000}:3000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ['sh', '-c', 'node dist/migrate.js && node dist/server.js']
+
+  worker:
+    build: .
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-webhooks}
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-24h}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-20}
+      RETRY_ATTEMPTS: ${RETRY_ATTEMPTS:-8}
+      RETRY_BASE_MS: ${RETRY_BASE_MS:-10000}
+      RETRY_MAX_MS: ${RETRY_MAX_MS:-21600000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ['sh', '-c', 'node dist/migrate.js && node dist/worker/main.js']
+
   postgres:
     image: postgres:16
     environment:

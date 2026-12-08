@@ -1,309 +1,220 @@
 # Webhook Delivery Service
 
-A multi-tenant webhook service for accepting producer events and delivering them
-to each active endpoint belonging to the authenticated tenant. Events are
-idempotent per tenant, deliveries are signed, and retryable failures are
-retried through BullMQ with a PostgreSQL-backed dead-letter state.
+A focused, multi-tenant webhook delivery service built with TypeScript,
+Fastify, PostgreSQL, Redis, and BullMQ.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  Producer -->|Bearer API key, event + Idempotency-Key| API[Fastify API]
-  API -->|SHA-256 tenant lookup, token bucket| Redis[(Redis 7)]
-  API -->|transaction: event + deliveries| DB[(PostgreSQL 16)]
-  API -->|enqueue after commit| Queue[BullMQ deliveries queue]
-  Queue --> Worker[Delivery worker]
-  Worker -->|signed HTTP POST| Endpoint[Subscriber endpoint]
-  Worker -->|attempts, status, circuit breaker| DB
-  Sweeper[30-second recovery sweeper] -->|re-enqueue due pending deliveries| Queue
-  API -->|health and Prometheus metrics| Operator
+  Client -->|JWT + JSON| API[Fastify API]
+  API -->|SQL| Postgres[(PostgreSQL)]
+  API -->|enqueue delivery| Redis[(Redis)]
+  Redis -->|BullMQ job| Worker[Background Worker]
+  Worker -->|HTTP POST| Receiver[Subscriber Endpoint]
+  Worker -->|attempt status| Postgres
 ```
 
-Tenant records and API-key hashes are provisioned in PostgreSQL. API keys are
-only accepted as `Authorization: Bearer <api_key>` and are SHA-256 hashed before
-lookup. The plaintext API key is never stored or logged.
+The API and worker are separate processes in the modular monolith. PostgreSQL
+stores tenants, users, memberships, endpoints, events, deliveries, and attempt
+history. Redis only provides BullMQ queue storage.
 
-## Delivery guarantees
+## Features
 
-- **At-least-once delivery:** a receiver can see the same delivery more than
-  once, including after a worker crash or a network timeout.
-- **Idempotent ingestion:** `POST /v1/events` requires an `Idempotency-Key`.
-  The unique key is scoped to a tenant. A repeat returns the original event
-  without inserting more deliveries.
-- **Receiver deduplication:** `webhook-id` is stable for a delivery across
-  retries. Receivers should store processed IDs and treat repeats as no-ops.
-- **Commit before enqueue:** event and delivery rows commit together before
-  BullMQ jobs are added. If Redis is unavailable after commit, a retry remains
-  safe and the sweeper recovers pending deliveries.
-- **Delivery state is in PostgreSQL:** `deliveries.status = 'dead'` is the
-  dead-letter state; attempt history remains in `delivery_attempts`.
-
-## Signature verification
-
-Each endpoint receives a generated secret once when it is created. For every
-request, the sender serializes the event JSON once and signs the exact bytes
-using HMAC-SHA256:
-
-```text
-HMAC-SHA256(secret, "<webhook-timestamp>.<raw request body>")
-```
-
-The hex digest is sent in `webhook-signature`. Verify the raw body before JSON
-parsing; re-serializing parsed JSON can change the bytes. A receiver should also
-reject timestamps more than five minutes old and compare signatures in constant
-time:
-
-```js
-import { createHmac, timingSafeEqual } from 'node:crypto';
-
-function verifyWebhook({ secret, timestamp, signature, rawBody }) {
-  const timestampSeconds = Number(timestamp);
-  const ageSeconds = Math.floor(Date.now() / 1000) - timestampSeconds;
-  if (!Number.isSafeInteger(timestampSeconds) || Math.abs(ageSeconds) > 300) {
-    return false;
-  }
-
-  const expected = createHmac('sha256', secret)
-    .update(`${timestamp}.`)
-    .update(rawBody)
-    .digest();
-  if (!/^[\da-f]{64}$/i.test(signature)) return false;
-  const received = Buffer.from(signature, 'hex');
-  return (
-    received.length === expected.length && timingSafeEqual(received, expected)
-  );
-}
-```
-
-`webhook-id` is the delivery ID; use it as the receiver's deduplication key.
-
-## Retry and failure handling
-
-The retry delay is `min(6 hours, 10 seconds × 2^(attempt - 1))` multiplied by
-jitter from 0.5 to 1.0. A valid `Retry-After` value is honored as a minimum
-delay. The configured default is eight total attempts (the first request plus
-up to seven retries).
-
-| Failed attempt | Jittered delay before the next retry |
-| -------------: | -----------------------------------: |
-|              1 |                         5–10 seconds |
-|              2 |                        10–20 seconds |
-|              3 |                        20–40 seconds |
-|              4 |                        40–80 seconds |
-|              5 |                       80–160 seconds |
-|              6 |                      160–320 seconds |
-|              7 |                      320–640 seconds |
-|              8 |    Terminal: delivery is marked dead |
-
-- HTTP 2xx marks delivery successful and resets the endpoint failure counter.
-- HTTP 4xx other than 408/429 is permanent and goes directly to dead.
-- HTTP 5xx, 408, 429, network errors, and timeouts are retried.
-- After ten consecutive endpoint failures, the endpoint circuit breaker
-  deactivates it and logs a warning. A deactivated endpoint is not sent new
-  deliveries.
-- The sweeper runs every 30 seconds and re-enqueues due pending deliveries
-  that have no active BullMQ job. Jobs use the delivery ID as a deterministic
-  job ID.
-- SIGTERM/SIGINT stops accepting worker jobs, waits for in-flight work, and
-  closes the worker, PostgreSQL pool, and Redis connections.
+- User registration and login with bcrypt password hashes and JWT authentication
+- Organizations (tenants) with membership checks and tenant-scoped SQL queries
+- Endpoint creation, update, deletion, enable/disable, and event-type filtering
+- Zod-validated event ingestion with tenant-scoped idempotency keys
+- BullMQ background delivery, HMAC-SHA256 payload signing, and attempt history
+- Exponential backoff, dead-letter handling, and `/v1/stats`
 
 ## Run locally
 
-Requirements: Node.js 20+, npm, and Docker Desktop with Docker Compose.
-
-Run these commands in PowerShell from the repository directory:
+Requirements: Node.js 20+, Docker Desktop, and Docker Compose.
 
 ```powershell
-npm install
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-npm run db:up
+npm ci
+Copy-Item .env.example .env
+$bytes = New-Object byte[] 48
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes)
+$secret = [Convert]::ToBase64String($bytes)
+(Get-Content .env) -replace '^JWT_SECRET=.*$', "JWT_SECRET=$secret" |
+  Set-Content -Encoding ascii .env
+docker compose up -d --wait postgres redis
 npm run migrate
-npm run seed
-```
-
-`npm run seed` creates the `demo` tenant and prints its generated `whk_` API
-key once. Save it securely. To rotate the demo key later, run
-`npm run seed -- --rotate`.
-
-Start the API in one PowerShell terminal:
-
-```powershell
 npm run dev
 ```
 
-Start the worker in a second terminal:
+In another terminal:
 
 ```powershell
 npm run start:worker
-```
-
-Once both are ready, run the end-to-end smoke test in another terminal:
-
-```powershell
 npm run smoke
 ```
 
-The smoke test checks the API and worker, creates a temporary tenant and local
-receiver, posts the same idempotency key twice, and verifies the HMAC and single
-delivery. For production mode, use `npm run build`, then `npm run start` for
-the compiled API. Configuration is read from `.env` and validated with zod:
+The smoke command registers and logs in a fresh user, creates a local receiver
+endpoint, posts an event, and verifies both successful delivery and its single
+HTTP 200 attempt record.
 
-| Variable              | Default                                                | Description                        |
-| --------------------- | ------------------------------------------------------ | ---------------------------------- |
-| `DATABASE_URL`        | `postgres://postgres:postgres@localhost:5432/webhooks` | PostgreSQL connection              |
-| `REDIS_URL`           | `redis://localhost:6379`                               | Redis connection                   |
-| `LOG_LEVEL`           | `info`                                                 | Pino log level                     |
-| `PORT`                | `3000`                                                 | API listen port                    |
-| `HOST`                | `0.0.0.0`                                              | API listen host                    |
-| `WORKER_CONCURRENCY`  | `20`                                                   | Concurrent delivery jobs           |
-| `RETRY_ATTEMPTS`      | `8`                                                    | Total delivery attempts            |
-| `RETRY_BASE_MS`       | `10000`                                                | Base retry delay                   |
-| `RETRY_MAX_MS`        | `21600000`                                             | Exponential retry delay cap        |
-| `SWEEPER_INTERVAL_MS` | `30000`                                                | Pending-delivery recovery interval |
-
-The Postgres Compose service, user, password, and database default to
-`postgres`, `postgres`, `postgres`, and `webhooks`. `npm run db:psql` opens an
-interactive `psql` session using those settings.
-
-Example requests in PowerShell using `Invoke-RestMethod`:
+For the full Docker stack:
 
 ```powershell
-$apiKey = "<paste-the-demo-key>"
-$endpoint = Invoke-RestMethod `
-  -Method Post `
-  -Uri "http://localhost:3000/v1/endpoints" `
-  -Headers @{ Authorization = "Bearer $apiKey" } `
-  -ContentType "application/json" `
-  -Body (@{ url = "https://receiver.example/webhooks" } | ConvertTo-Json)
+docker compose up --build --wait
+docker compose ps
+```
 
-$event = Invoke-RestMethod `
-  -Method Post `
+The API is available at `http://localhost:3000` and API documentation at
+`http://localhost:3000/docs` (`/docs/json` serves the OpenAPI specification).
+Set `JWT_SECRET` in `.env` to a unique random value of at least 32 characters
+before starting the API or worker; the application does not provide a default.
+
+Configuration is validated at startup:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgres://postgres:change-me@localhost:5432/webhooks` | PostgreSQL |
+| `REDIS_URL` | `redis://localhost:6379` | Redis/BullMQ |
+| `JWT_SECRET` | required (32+ characters) | JWT signing secret |
+| `JWT_EXPIRES_IN` | `24h` | JWT lifetime |
+| `PORT` | `3000` | API port |
+| `HOST` | `0.0.0.0` | API bind address |
+| `WORKER_CONCURRENCY` | `20` | Worker job concurrency |
+| `RETRY_ATTEMPTS` | `8` | Total delivery attempts |
+| `RETRY_BASE_MS` | `10000` | Base retry delay |
+| `RETRY_MAX_MS` | `21600000` | Maximum retry delay |
+
+Keep secrets in `.env`; `.env.example` contains placeholders only.
+
+## API overview
+
+Register and log in:
+
+```powershell
+$register = Invoke-RestMethod -Method Post `
+  -Uri "http://localhost:3000/v1/auth/register" `
+  -ContentType "application/json" `
+  -Body (@{
+    email = "owner@example.com"
+    password = "password123"
+    organizationName = "My Organization"
+  } | ConvertTo-Json)
+
+$token = $register.token
+```
+
+Create an endpoint:
+
+```powershell
+Invoke-RestMethod -Method Post `
+  -Uri "http://localhost:3000/v1/endpoints" `
+  -Headers @{ Authorization = "Bearer $token" } `
+  -ContentType "application/json" `
+  -Body (@{
+    url = "https://receiver.example/webhooks"
+    eventTypes = @("order.created")
+  } | ConvertTo-Json)
+```
+
+Ingest an event:
+
+```powershell
+Invoke-RestMethod -Method Post `
   -Uri "http://localhost:3000/v1/events" `
   -Headers @{
-    Authorization = "Bearer $apiKey"
+    Authorization = "Bearer $token"
     "Idempotency-Key" = "order-123-created"
   } `
   -ContentType "application/json" `
-  -Body (@{ type = "order.created"; payload = @{ order_id = "123" } } | ConvertTo-Json -Depth 10)
+  -Body (@{
+    type = "order.created"
+    payload = @{ order_id = "123" }
+  } | ConvertTo-Json -Depth 10)
 ```
 
-The same requests using `curl.exe` from PowerShell:
+Main routes:
 
-```powershell
-curl.exe -X POST "http://localhost:3000/v1/endpoints" `
-  -H "Authorization: Bearer $apiKey" `
-  -H "Content-Type: application/json" `
-  -d "{`"url`":`"https://receiver.example/webhooks`"}"
+| Method | Route | Purpose |
+| --- | --- | --- |
+| POST | `/v1/auth/register` | Register user and organization |
+| POST | `/v1/auth/login` | Login and receive JWT |
+| GET | `/v1/organizations` | List memberships |
+| GET/POST/PATCH/DELETE | `/v1/endpoints` and `/v1/endpoints/:id` | Endpoint monitoring and CRUD |
+| GET/POST | `/v1/events` and `/v1/events/:id` | Event monitoring and ingestion |
+| GET | `/v1/deliveries` | List tenant deliveries |
+| GET | `/v1/deliveries/:id` | Delivery status and attempt history |
+| GET | `/v1/stats` | Tenant event totals |
+| GET | `/healthz` | PostgreSQL and Redis health |
+| GET | `/docs` | Swagger/OpenAPI documentation |
 
-curl.exe -X POST "http://localhost:3000/v1/events" `
-  -H "Authorization: Bearer $apiKey" `
-  -H "Idempotency-Key: order-123-created" `
-  -H "Content-Type: application/json" `
-  -d "{`"type`":`"order.created`",`"payload`":{`"order_id`":`"123`"}}"
+## Delivery and retries
+
+The retry delay is:
+
+`min(RETRY_MAX_MS, RETRY_BASE_MS * 2^(attempt - 1)) * random(0.5, 1.0)`
+
+HTTP 408, 429, and 5xx responses plus network errors are retried. Other HTTP
+4xx responses are terminal. Successful deliveries are marked `delivered`;
+permanently failed deliveries remain in the dead-letter state. Each attempt
+records HTTP status, timestamp, duration, and error text.
+
+The default schedule is approximately 5-10 seconds for attempt 1, 10-20 seconds
+for attempt 2, and 20-40 seconds for attempt 3, with jitter and
+`RETRY_MAX_MS`/`RETRY_ATTEMPTS` controlling the terminal behavior.
+
+## Delivery states
+
+Each delivery tracks one event-to-endpoint attempt sequence. `pending` means it
+is queued or waiting for its next retry; `processing` means the worker is
+handling it; `delivered` means the receiver accepted it; and `dead` means it
+failed permanently or exhausted its configured attempts. The `failed` status
+is available for terminal failures in the data model.
+
+An event summarizes its deliveries: it stays `processing` while any delivery
+is processing, stays `pending` while any delivery is waiting, becomes `failed`
+when a delivery is dead/failed and none are still active or waiting, and becomes
+`delivered` when all its deliveries succeeded. If an event has no matching
+active endpoints, it has no deliveries to advance its initial `pending` state.
+
+The monitoring list endpoints accept `limit` (default 50, maximum 200) and
+`offset`. Delivery lists also accept `status`, `event_id`, and `endpoint_id`;
+event lists accept `status`. Both return the filtered `total` alongside the
+requested page.
+
+## HMAC signing
+
+Webhook requests include `webhook-id`, `webhook-timestamp`, and
+`webhook-signature`. The signature covers the timestamp and exact raw JSON
+body:
+
+```text
+HMAC-SHA256(endpoint-secret, "<timestamp>.<raw-body>")
 ```
 
-The endpoint-creation response includes its generated signing secret once.
-Store it securely at the receiver. `GET /healthz` checks PostgreSQL and Redis;
-`GET /metrics` returns basic Prometheus text metrics. `GET /` is public and
-returns service metadata and route links.
+Event ingestion accepts `Idempotency-Key`. The key is unique per tenant and
+repeated ingestion returns the original event without creating duplicate
+deliveries.
 
-## Troubleshooting
-
-- **Port already in use:** set `PORT` in `.env` for the API, `POSTGRES_PORT`
-  for Postgres, or `REDIS_PORT` for Redis, then restart the affected service.
-- **Containers not healthy:** run `docker compose ps` and
-  `docker compose logs postgres redis` to inspect startup and health-check logs.
-- **`role "postgres" does not exist`:** the existing Docker volume may have
-  been initialized with the old `webhooks` role. This removes the local
-  database and Redis volumes; run `docker compose down -v`, then
-  `npm run db:up` and `npm run migrate` to recreate them with the current
-  credentials.
-- **Redis connection refused:** check that `npm run db:up` completed and Redis
-  is healthy with `docker compose ps`; confirm `REDIS_URL` in `.env` uses the
-  host port configured by `REDIS_PORT`.
-
-## Tests and CI
+## Testing
 
 ```powershell
 npm run lint
 npm run typecheck
 npm test -- --runInBand
+npm run build
 ```
 
-Unit tests run without containers. To run integration tests against real
-PostgreSQL and Redis Testcontainers, Docker must be running. Enable them in
-PowerShell before running Jest:
-
-```powershell
-$env:RUN_INTEGRATION_TESTS = "1"
-npm test -- --runInBand
-$env:RUN_INTEGRATION_TESTS = $null
-```
-
-The GitHub Actions workflow runs lint, strict TypeScript checking, Jest with
-coverage (including Testcontainers), and a Docker image build on pushes and pull
-requests.
-
-## Load testing
-
-Install k6 separately. Start the local stack as described above, then provision
-three load-test tenants and their local API-key file:
-
-```powershell
-npm run seed -- --tenants 3
-```
-
-Start the mock receiver in one PowerShell terminal:
-
-```powershell
-npm run loadtest:mock
-```
-
-In another terminal, the k6 script reads its tenant credentials from the
-gitignored `loadtest/tenants.json`, registers signed normal and always-failing
-receiver endpoints, then ramps up and posts 10,000 events with deliberate
-idempotency-key repeats:
-
-```powershell
-npm run loadtest
-```
-
-The script gates p95 ingestion latency and ingestion error rate. The mock
-receiver's `/stats` endpoint reports invalid signatures, unique webhook IDs,
-and duplicate webhook IDs. After the worker has drained the workload, print
-the database report with:
-
-```powershell
-npm run loadtest:report
-```
-
-The SQL report includes pending/delivered/dead counts, success rate, average
-attempts per delivered delivery, and p95 time-to-delivery. Load-test results
-should be filled in only after a real run:
-
-| Metric                         | Measured result       |
-| ------------------------------ | --------------------- |
-| Events/sec                     | [fill after real run] |
-| Success rate                   | [fill after real run] |
-| p95 ingestion latency          | [fill after real run] |
-| Duplicate webhook IDs received | [fill after real run] |
+The Jest suite uses Supertest and real PostgreSQL/Redis Testcontainers. Docker
+must be running. GitHub Actions runs lint, typecheck, tests, and a Docker build.
 
 ## Trade-offs and what I'd do next
 
-- Tenant creation and API-key rotation are intentionally handled out of band;
-  a production control plane should provision tenants, rotate keys, and expose
-  credentials once.
-- Delivery is at-least-once, not exactly-once. Receiver-side idempotency is
-  required for side effects.
-- The queue and worker are shared across tenants. Per-tenant fairness and
-  concurrency quotas could prevent a high-volume tenant from consuming shared
-  capacity.
-- Endpoint URLs currently require HTTP or HTTPS but are not constrained by an
-  outbound network policy. A production deployment should block private,
-  loopback, link-local, and cloud metadata destinations and re-check DNS on
-  redirects to reduce SSRF risk.
-- Metrics are intentionally lightweight. Production operations should add
-  histograms, queue-lag alerts, endpoint health views, and tracing.
-- The sweeper is a bounded database poll. At larger scale, shard its scan or
-  use a durable outbox and partitioned queueing strategy.
+- There is no sweeper to recover the gap between committing an event and
+  enqueueing its deliveries; I would add a PostgreSQL-backed outbox/reconciler.
+- Ingestion uses tenant-scoped JWTs instead of dedicated per-tenant API keys;
+  I would add revocable API keys with scoped permissions.
+- Dead-letter is a database state with attempt history but no replay operation;
+  I would add an audited, tenant-scoped replay workflow.
+- Delivery is at-least-once, so receivers should deduplicate using `webhook-id`.
+- Retries and scheduling are intentionally simple rather than sharded or
+  managed for per-tenant fairness.

@@ -12,7 +12,7 @@ export interface DeliveryJobData {
 
 interface DeliveryRecord {
   id: string;
-  status: 'pending' | 'delivered' | 'dead';
+  status: 'pending' | 'processing' | 'delivered' | 'failed' | 'dead';
   attempt_count: number;
   endpoint_id: string;
   endpoint_url: string;
@@ -36,6 +36,45 @@ export function classifyStatusCode(statusCode: number): DeliveryOutcome {
     return 'retryable';
   }
   return 'permanent';
+}
+
+async function setEventStatus(eventId: string): Promise<void> {
+  await pool.query(
+    `UPDATE events e
+     SET status = CASE
+       WHEN EXISTS (
+         SELECT 1 FROM deliveries d
+         WHERE d.event_id = e.id AND d.status = 'processing'
+       ) THEN 'processing'
+       WHEN EXISTS (
+         SELECT 1 FROM deliveries d
+         WHERE d.event_id = e.id AND d.status = 'pending'
+       ) THEN 'pending'
+       WHEN EXISTS (
+         SELECT 1 FROM deliveries d
+         WHERE d.event_id = e.id AND d.status IN ('failed', 'dead')
+       ) THEN 'failed'
+       WHEN EXISTS (
+         SELECT 1 FROM deliveries d
+         WHERE d.event_id = e.id
+       ) AND NOT EXISTS (
+         SELECT 1 FROM deliveries d
+         WHERE d.event_id = e.id AND d.status <> 'delivered'
+       ) THEN 'delivered'
+       ELSE status
+     END
+     WHERE e.id = $1`,
+    [eventId],
+  );
+}
+
+async function markProcessing(record: DeliveryRecord): Promise<void> {
+  await pool.query(
+    `UPDATE deliveries SET status = 'processing'
+     WHERE id = $1 AND status = 'pending'`,
+    [record.id],
+  );
+  await setEventStatus(record.event_id);
 }
 
 function retryAfterMs(value: string | null, nowMs: number): number | undefined {
@@ -63,6 +102,7 @@ async function updateFailure(
   delayMs: number | null,
   logger: DeliveryLogger,
 ): Promise<void> {
+  void logger;
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -72,7 +112,11 @@ async function updateFailure(
       [record.id, statusCode, latencyMs, failure],
     );
     const status =
-      permanent || attemptNumber >= config.RETRY_ATTEMPTS ? 'dead' : 'pending';
+      permanent
+        ? 'dead'
+        : attemptNumber >= config.RETRY_ATTEMPTS
+          ? 'dead'
+          : 'pending';
     await client.query(
       `UPDATE deliveries SET status = $2, attempt_count = $3,
               next_attempt_at = CASE WHEN $2 = 'pending'
@@ -82,29 +126,8 @@ async function updateFailure(
        WHERE id = $1`,
       [record.id, status, attemptNumber, delayMs, statusCode, failure],
     );
-    const endpoint = await client.query<{
-      consecutive_failures: number;
-      active: boolean;
-    }>(
-      `UPDATE endpoints
-       SET consecutive_failures = consecutive_failures + 1,
-           active = CASE WHEN consecutive_failures + 1 >= 10 THEN false ELSE active END
-       WHERE id = $1
-       RETURNING consecutive_failures, active`,
-      [record.endpoint_id],
-    );
     await client.query('COMMIT');
-
-    const endpointState = endpoint.rows[0];
-    if (endpointState && endpointState.consecutive_failures >= 10) {
-      logger.warn(
-        {
-          endpointId: record.endpoint_id,
-          consecutiveFailures: endpointState.consecutive_failures,
-        },
-        'Endpoint circuit breaker deactivated endpoint',
-      );
-    }
+    await setEventStatus(record.event_id);
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -133,11 +156,8 @@ async function markDelivered(
        WHERE id = $1`,
       [record.id, attemptNumber, statusCode],
     );
-    await client.query(
-      'UPDATE endpoints SET consecutive_failures = 0 WHERE id = $1',
-      [record.endpoint_id],
-    );
     await client.query('COMMIT');
+    await setEventStatus(record.event_id);
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -169,12 +189,14 @@ export async function processDelivery(
 ): Promise<void> {
   const record = await loadDelivery(job.data.deliveryId);
   if (!record || record.status !== 'pending') return;
+  await markProcessing(record);
   if (!record.endpoint_active) {
     await pool.query(
       `UPDATE deliveries SET status = 'dead', last_error = 'Endpoint is inactive',
-              next_attempt_at = NULL WHERE id = $1 AND status = 'pending'`,
+              next_attempt_at = NULL WHERE id = $1`,
       [record.id],
     );
+    await setEventStatus(record.event_id);
     return;
   }
 

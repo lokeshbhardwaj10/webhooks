@@ -7,15 +7,12 @@ const dockerCheck = spawnSync('docker', ['info'], {
 });
 const dockerAvailable = dockerCheck.status === 0;
 
-if (dockerAvailable) {
-  process.env.RUN_INTEGRATION_TESTS = '1';
-} else {
-  process.env.RUN_INTEGRATION_TESTS = '0';
+if (!dockerAvailable) {
   const reason = dockerCheck.error?.message ?? 'Docker daemon is unreachable';
-  console.warn(
-    `Docker is unavailable (${reason}); skipping Testcontainers integration suite.`,
-  );
+  console.error(`Docker is unavailable (${reason}); integration tests cannot run.`);
+  process.exit(1);
 }
+process.env.RUN_INTEGRATION_TESTS = '1';
 
 const jestPath = fileURLToPath(
   new URL('../node_modules/jest/bin/jest.js', import.meta.url),

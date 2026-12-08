@@ -1,98 +1,110 @@
-import { createHash, randomBytes } from 'node:crypto';
-import { createRequire } from 'node:module';
+import { randomBytes } from 'node:crypto';
 import Fastify, {
   type FastifyInstance,
   type FastifyReply,
   type FastifyRequest,
 } from 'fastify';
+import swagger from '@fastify/swagger';
+import bcrypt from 'bcrypt';
+import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { config } from '../config.js';
 import { pool } from '../lib/db.js';
-import { consumeTenantToken } from '../lib/rateLimit.js';
-import { deliveriesQueue, enqueueDelivery, redis } from '../lib/redis.js';
+import { enqueueDelivery, deliveriesQueue, redis } from '../lib/redis.js';
 
 interface Tenant {
   id: string;
   name: string;
-  rate_limit_per_min: number;
+}
+
+interface AuthPayload {
+  sub: string;
+  tenantId: string;
+  email: string;
 }
 
 interface StoredEvent {
   id: string;
+  tenant_id: string;
   type: string;
   payload: unknown;
   idempotency_key: string;
+  status: 'pending' | 'processing' | 'delivered' | 'failed';
   created_at: Date;
 }
 
 declare module 'fastify' {
   interface FastifyRequest {
     tenant: Tenant | null;
+    auth: AuthPayload | null;
   }
 }
+
+const registerSchema = z.object({
+  email: z.string().email().max(320),
+  password: z.string().min(8).max(128),
+  organizationName: z.string().trim().min(1).max(200),
+});
+
+const loginSchema = z.object({
+  email: z.string().email().max(320),
+  password: z.string().min(1).max(128),
+  organizationId: z.string().uuid().optional(),
+});
 
 const endpointBodySchema = z.object({
   url: z
     .string()
     .url()
-    .refine((value) => {
-      const protocol = new URL(value).protocol;
-      return protocol === 'http:' || protocol === 'https:';
-    }, 'Endpoint URL must use HTTP or HTTPS'),
+    .refine((value) => ['http:', 'https:'].includes(new URL(value).protocol)),
+  eventTypes: z
+    .array(z.string().trim().min(1).max(200))
+    .min(1)
+    .default(['*']),
+  active: z.boolean().optional(),
 });
+
+const endpointUpdateSchema = z
+  .object({
+    url: z
+      .string()
+      .url()
+      .refine((value) => ['http:', 'https:'].includes(new URL(value).protocol))
+      .optional(),
+    eventTypes: z.array(z.string().trim().min(1).max(200)).min(1).optional(),
+    active: z.boolean().optional(),
+  })
+  .refine((value) => Object.keys(value).length > 0);
 
 const eventBodySchema = z
   .object({
-    type: z.string().min(1).max(200),
+    type: z.string().trim().min(1).max(200),
     payload: z.unknown(),
   })
   .refine((value) => value.payload !== undefined, 'payload is required');
 
 const paramsSchema = z.object({ id: z.string().uuid() });
-const packageMetadata = z
-  .object({ name: z.string(), version: z.string() })
-  .parse(createRequire(import.meta.url)('../../package.json'));
+const paginationQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+const eventListQuerySchema = paginationQuerySchema.extend({
+  status: z.enum(['pending', 'processing', 'delivered', 'failed']).optional(),
+});
+const deliveryListQuerySchema = paginationQuerySchema.extend({
+  status: z
+    .enum(['pending', 'processing', 'delivered', 'failed', 'dead'])
+    .optional(),
+  event_id: z.string().uuid().optional(),
+  endpoint_id: z.string().uuid().optional(),
+});
 
-function unauthorized(reply: FastifyReply): void {
-  void reply.code(401).send({ error: 'Unauthorized' });
+function unauthorized(reply: FastifyReply, message = 'Unauthorized'): void {
+  void reply.code(401).send({ error: message });
 }
 
-async function authenticate(
-  request: FastifyRequest,
-  reply: FastifyReply,
-): Promise<void> {
-  if (!request.url.startsWith('/v1/')) return;
-
-  const authorization = request.headers.authorization;
-  const match = authorization?.match(/^Bearer\s+(.+)$/i);
-  if (!match?.[1]) {
-    unauthorized(reply);
-    return;
-  }
-
-  const apiKeyHash = createHash('sha256').update(match[1]).digest('hex');
-  const result = await pool.query<Tenant>(
-    'SELECT id, name, rate_limit_per_min FROM tenants WHERE api_key_hash = $1',
-    [apiKeyHash],
-  );
-  const tenant = result.rows[0];
-  if (!tenant) {
-    unauthorized(reply);
-    return;
-  }
-  request.tenant = tenant;
-  const rate = await consumeTenantToken(
-    redis,
-    tenant.id,
-    tenant.rate_limit_per_min,
-  );
-  reply.header('X-RateLimit-Limit', rate.limit);
-  reply.header('X-RateLimit-Remaining', rate.remaining);
-  reply.header('X-RateLimit-Reset', rate.resetAtSeconds);
-  if (!rate.allowed) {
-    reply.header('Retry-After', rate.retryAfterSeconds);
-    await reply.code(429).send({ error: 'Rate limit exceeded' });
-  }
+function validationError(reply: FastifyReply, error: z.ZodError): void {
+  void reply.code(400).send({ error: 'Invalid request', details: error.issues });
 }
 
 function requireTenant(request: FastifyRequest): Tenant {
@@ -100,10 +112,10 @@ function requireTenant(request: FastifyRequest): Tenant {
   return request.tenant;
 }
 
-function validationError(reply: FastifyReply, error: z.ZodError): void {
-  void reply
-    .code(400)
-    .send({ error: 'Invalid request', details: error.issues });
+function signToken(payload: AuthPayload): string {
+  return jwt.sign(payload, config.JWT_SECRET, {
+    expiresIn: config.JWT_EXPIRES_IN,
+  } as jwt.SignOptions);
 }
 
 export function createApp(): FastifyInstance {
@@ -118,19 +130,200 @@ export function createApp(): FastifyInstance {
   });
 
   app.decorateRequest('tenant', null);
-  app.addHook('preHandler', authenticate);
+  app.decorateRequest('auth', null);
+
+  app.register(swagger, {
+    openapi: {
+      info: {
+        title: 'Webhook Delivery Service',
+        description: 'Multi-tenant webhook ingestion and delivery API',
+        version: '1.0.0',
+      },
+    },
+  });
+  app.get('/docs', async (_request, reply) =>
+    reply.type('text/html').send(`<!doctype html>
+<html>
+  <head><title>Webhook Delivery Service API</title></head>
+  <body>
+    <h1>Webhook Delivery Service API</h1>
+    <p><a href="/docs/json">OpenAPI JSON</a></p>
+  </body>
+</html>`),
+  );
+  app.get('/docs/json', async () => ({
+      openapi: '3.0.3',
+      info: {
+        title: 'Webhook Delivery Service',
+        description: 'Multi-tenant webhook ingestion and delivery API',
+        version: '1.0.0',
+      },
+      paths: {
+        '/': {
+          get: { summary: 'Service metadata', security: [] },
+        },
+        '/v1/auth/register': {
+          post: {
+            summary: 'Register user and organization',
+            security: [],
+          },
+        },
+        '/v1/auth/login': {
+          post: { summary: 'Login and receive JWT', security: [] },
+        },
+        '/v1/organizations': { get: { summary: 'List organizations' } },
+        '/v1/endpoints': {
+          get: { summary: 'List endpoints' },
+          post: { summary: 'Create endpoint' },
+        },
+        '/v1/endpoints/{id}': {
+          get: { summary: 'Get endpoint' },
+          patch: { summary: 'Update endpoint' },
+          delete: { summary: 'Delete endpoint' },
+        },
+        '/v1/events': {
+          get: {
+            summary: 'List events',
+            parameters: [
+              {
+                name: 'status',
+                in: 'query',
+                required: false,
+                schema: {
+                  type: 'string',
+                  enum: ['pending', 'processing', 'delivered', 'failed'],
+                },
+              },
+              {
+                name: 'limit',
+                in: 'query',
+                required: false,
+                schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+              },
+              {
+                name: 'offset',
+                in: 'query',
+                required: false,
+                schema: { type: 'integer', minimum: 0, default: 0 },
+              },
+            ],
+          },
+          post: { summary: 'Ingest event' },
+        },
+        '/v1/events/{id}': { get: { summary: 'Get event' } },
+        '/v1/deliveries': {
+          get: {
+            summary: 'List deliveries',
+            parameters: [
+              {
+                name: 'status',
+                in: 'query',
+                required: false,
+                schema: {
+                  type: 'string',
+                  enum: ['pending', 'processing', 'delivered', 'failed', 'dead'],
+                },
+              },
+              {
+                name: 'event_id',
+                in: 'query',
+                required: false,
+                schema: { type: 'string', format: 'uuid' },
+              },
+              {
+                name: 'endpoint_id',
+                in: 'query',
+                required: false,
+                schema: { type: 'string', format: 'uuid' },
+              },
+              {
+                name: 'limit',
+                in: 'query',
+                required: false,
+                schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+              },
+              {
+                name: 'offset',
+                in: 'query',
+                required: false,
+                schema: { type: 'integer', minimum: 0, default: 0 },
+              },
+            ],
+          },
+        },
+        '/v1/deliveries/{id}': { get: { summary: 'Get delivery and attempts' } },
+        '/v1/stats': { get: { summary: 'Tenant event statistics' } },
+        '/healthz': {
+          get: { summary: 'Health check', security: [] },
+        },
+        '/metrics': {
+          get: { summary: 'Tenant Prometheus metrics' },
+        },
+      },
+      components: {
+        securitySchemes: {
+          bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
+        },
+      },
+      security: [{ bearerAuth: [] }],
+    }),
+  );
+
+  app.addHook('preHandler', async (request, reply) => {
+    if (
+      (!request.url.startsWith('/v1/') && request.url !== '/metrics') ||
+      request.url.startsWith('/v1/auth/')
+    ) return;
+    const match = request.headers.authorization?.match(/^Bearer\s+(.+)$/i);
+    if (!match?.[1]) {
+      unauthorized(reply);
+      return;
+    }
+    try {
+      const payload = jwt.verify(match[1], config.JWT_SECRET) as jwt.JwtPayload &
+        AuthPayload;
+      const tenantId = payload.tenantId;
+      if (!payload.sub || !tenantId) throw new Error('Invalid token');
+
+      const membership = await pool.query<{ tenant_id: string }>(
+        `SELECT tenant_id FROM tenant_memberships
+         WHERE user_id = $1 AND tenant_id = $2`,
+        [payload.sub, tenantId],
+      );
+      if (!membership.rowCount) {
+        unauthorized(reply);
+        return;
+      }
+      const tenant = await pool.query<Tenant>(
+        'SELECT id, name FROM tenants WHERE id = $1',
+        [tenantId],
+      );
+      if (!tenant.rowCount || !tenant.rows[0]) {
+        unauthorized(reply);
+        return;
+      }
+      request.auth = {
+        sub: payload.sub,
+        tenantId,
+        email: payload.email,
+      };
+      request.tenant = tenant.rows[0];
+    } catch {
+      unauthorized(reply);
+    }
+  });
 
   app.get('/', async () => ({
-    service: packageMetadata.name,
-    version: packageMetadata.version,
+    service: 'webhook-delivery-service',
+    version: '1.0.0',
     links: {
+      docs: '/docs',
       health: '/healthz',
-      metrics: '/metrics',
+      register: '/v1/auth/register',
+      login: '/v1/auth/login',
       endpoints: '/v1/endpoints',
       events: '/v1/events',
-      event: '/v1/events/:id',
-      delivery: '/v1/deliveries/:id',
-      replay: '/v1/deliveries/:id/replay',
+      stats: '/v1/stats',
     },
   }));
 
@@ -145,21 +338,125 @@ export function createApp(): FastifyInstance {
     }
   });
 
+  app.post('/v1/auth/register', async (request, reply) => {
+    const parsed = registerSchema.safeParse(request.body);
+    if (!parsed.success) return validationError(reply, parsed.error);
+
+    const existing = await pool.query(
+      'SELECT id FROM users WHERE email = $1',
+      [parsed.data.email.toLowerCase()],
+    );
+    if (existing.rowCount) return reply.code(409).send({ error: 'Email already registered' });
+
+    const passwordHash = await bcrypt.hash(parsed.data.password, 12);
+    const apiKeyHash = randomBytes(32).toString('hex');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const user = await client.query<{ id: string }>(
+        `INSERT INTO users (email, password_hash)
+         VALUES ($1, $2) RETURNING id`,
+        [parsed.data.email.toLowerCase(), passwordHash],
+      );
+      const tenant = await client.query<{ id: string; name: string }>(
+        `INSERT INTO tenants (name, api_key_hash)
+         VALUES ($1, $2) RETURNING id, name`,
+        [parsed.data.organizationName, apiKeyHash],
+      );
+      if (!user.rows[0] || !tenant.rows[0]) throw new Error('Registration insert failed');
+      await client.query(
+        `INSERT INTO tenant_memberships (user_id, tenant_id, role)
+         VALUES ($1, $2, 'owner')`,
+        [user.rows[0].id, tenant.rows[0].id],
+      );
+      await client.query('COMMIT');
+      const payload: AuthPayload = {
+        sub: user.rows[0].id,
+        tenantId: tenant.rows[0].id,
+        email: parsed.data.email.toLowerCase(),
+      };
+      return reply.code(201).send({
+        token: signToken(payload),
+        tenant: tenant.rows[0],
+        user: { id: user.rows[0].id, email: payload.email },
+      });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  });
+
+  app.post('/v1/auth/login', async (request, reply) => {
+    const parsed = loginSchema.safeParse(request.body);
+    if (!parsed.success) return validationError(reply, parsed.error);
+
+    const user = await pool.query<{ id: string; email: string; password_hash: string }>(
+      `SELECT id, email, password_hash FROM users WHERE email = $1`,
+      [parsed.data.email.toLowerCase()],
+    );
+    if (!user.rows[0] || !(await bcrypt.compare(parsed.data.password, user.rows[0].password_hash))) {
+      return reply.code(401).send({ error: 'Invalid email or password' });
+    }
+
+    const membership = await pool.query<{ tenant_id: string; name: string }>(
+      `SELECT tm.tenant_id, t.name
+       FROM tenant_memberships tm
+       JOIN tenants t ON t.id = tm.tenant_id
+       WHERE tm.user_id = $1
+       ORDER BY tm.tenant_id
+       LIMIT 1`,
+      [user.rows[0].id],
+    );
+    let organization = membership.rows[0];
+    if (parsed.data.organizationId) {
+      const selected = await pool.query<{ tenant_id: string; name: string }>(
+        `SELECT tm.tenant_id, t.name
+         FROM tenant_memberships tm
+         JOIN tenants t ON t.id = tm.tenant_id
+         WHERE tm.user_id = $1 AND tm.tenant_id = $2`,
+        [user.rows[0].id, parsed.data.organizationId],
+      );
+      organization = selected.rows[0];
+    }
+    if (!organization) return reply.code(403).send({ error: 'No organization membership' });
+
+    const payload: AuthPayload = {
+      sub: user.rows[0].id,
+      tenantId: organization.tenant_id,
+      email: user.rows[0].email,
+    };
+    return {
+      token: signToken(payload),
+      tenant: { id: organization.tenant_id, name: organization.name },
+    };
+  });
+
+  app.get('/v1/organizations', async (request) => {
+    const auth = request.auth;
+    if (!auth) throw new Error('Authenticated user is unavailable');
+    const result = await pool.query(
+      `SELECT t.id, t.name
+       FROM tenant_memberships tm
+       JOIN tenants t ON t.id = tm.tenant_id
+       WHERE tm.user_id = $1
+       ORDER BY t.name`,
+      [auth.sub],
+    );
+    return { organizations: result.rows };
+  });
+
   app.post('/v1/endpoints', async (request, reply) => {
     const parsed = endpointBodySchema.safeParse(request.body);
     if (!parsed.success) return validationError(reply, parsed.error);
     const tenant = requireTenant(request);
     const secret = randomBytes(32).toString('hex');
-    const result = await pool.query<{
-      id: string;
-      url: string;
-      active: boolean;
-      created_at: Date;
-    }>(
-      `INSERT INTO endpoints (tenant_id, url, secret)
-       VALUES ($1, $2, $3)
-       RETURNING id, url, active, created_at`,
-      [tenant.id, parsed.data.url, secret],
+    const result = await pool.query(
+      `INSERT INTO endpoints (tenant_id, url, secret, active, event_types)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, url, active, event_types, created_at`,
+      [tenant.id, parsed.data.url, secret, parsed.data.active ?? true, parsed.data.eventTypes],
     );
     return reply.code(201).send({ ...result.rows[0], secret });
   });
@@ -167,40 +464,74 @@ export function createApp(): FastifyInstance {
   app.get('/v1/endpoints', async (request) => {
     const tenant = requireTenant(request);
     const result = await pool.query(
-      `SELECT id, url, active, consecutive_failures, created_at
+      `SELECT id, url, active, event_types, created_at
        FROM endpoints WHERE tenant_id = $1 ORDER BY created_at DESC`,
       [tenant.id],
     );
     return { endpoints: result.rows };
   });
 
-  app.patch('/v1/endpoints/:id', async (request, reply) => {
-    const parsedParams = paramsSchema.safeParse(request.params);
-    if (!parsedParams.success)
-      return validationError(reply, parsedParams.error);
+  app.get('/v1/endpoints/:id', async (request, reply) => {
+    const parsed = paramsSchema.safeParse(request.params);
+    if (!parsed.success) return validationError(reply, parsed.error);
     const tenant = requireTenant(request);
     const result = await pool.query(
-      `UPDATE endpoints SET active = false
-       WHERE id = $1 AND tenant_id = $2
-       RETURNING id, url, active, created_at`,
-      [parsedParams.data.id, tenant.id],
+      `SELECT id, url, active, event_types, created_at
+       FROM endpoints WHERE id = $1 AND tenant_id = $2`,
+      [parsed.data.id, tenant.id],
     );
     if (!result.rowCount) return reply.code(404).send({ error: 'Not found' });
     return result.rows[0];
   });
 
+  app.patch('/v1/endpoints/:id', async (request, reply) => {
+    const parsedParams = paramsSchema.safeParse(request.params);
+    if (!parsedParams.success) return validationError(reply, parsedParams.error);
+    const parsed = endpointUpdateSchema.safeParse(request.body);
+    if (!parsed.success) return validationError(reply, parsed.error);
+    const tenant = requireTenant(request);
+
+    const result = await pool.query(
+      `UPDATE endpoints
+       SET url = COALESCE($3, url),
+           event_types = COALESCE($4, event_types),
+           active = COALESCE($5, active)
+       WHERE id = $1 AND tenant_id = $2
+       RETURNING id, url, active, event_types, created_at`,
+      [
+        parsedParams.data.id,
+        tenant.id,
+        parsed.data.url ?? null,
+        parsed.data.eventTypes ?? null,
+        parsed.data.active ?? null,
+      ],
+    );
+    if (!result.rowCount) return reply.code(404).send({ error: 'Not found' });
+    return result.rows[0];
+  });
+
+  app.delete('/v1/endpoints/:id', async (request, reply) => {
+    const parsed = paramsSchema.safeParse(request.params);
+    if (!parsed.success) return validationError(reply, parsed.error);
+    const tenant = requireTenant(request);
+    const result = await pool.query(
+      'DELETE FROM endpoints WHERE id = $1 AND tenant_id = $2',
+      [parsed.data.id, tenant.id],
+    );
+    if (!result.rowCount) return reply.code(404).send({ error: 'Not found' });
+    return reply.code(204).send();
+  });
+
   app.post('/v1/events', async (request, reply) => {
-    const keyHeader = request.headers['idempotency-key'];
-    const idempotencyKey = Array.isArray(keyHeader) ? keyHeader[0] : keyHeader;
-    if (!idempotencyKey || idempotencyKey.length > 255) {
-      return reply
-        .code(400)
-        .send({ error: 'A valid Idempotency-Key is required' });
+    const idempotencyKey = request.headers['idempotency-key'];
+    const key = Array.isArray(idempotencyKey) ? idempotencyKey[0] : idempotencyKey;
+    if (!key || key.length > 255) {
+      return reply.code(400).send({ error: 'A valid Idempotency-Key is required' });
     }
     const parsed = eventBodySchema.safeParse(request.body);
     if (!parsed.success) return validationError(reply, parsed.error);
-
     const tenant = requireTenant(request);
+
     const client = await pool.connect();
     let event: StoredEvent;
     let created = true;
@@ -208,34 +539,31 @@ export function createApp(): FastifyInstance {
     try {
       await client.query('BEGIN');
       const inserted = await client.query<StoredEvent>(
-        `INSERT INTO events (tenant_id, type, payload, idempotency_key)
-         VALUES ($1, $2, $3, $4)
+        `INSERT INTO events (tenant_id, type, payload, idempotency_key, status)
+         VALUES ($1, $2, $3, $4, 'pending')
          ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
-         RETURNING id, type, payload, idempotency_key, created_at`,
-        [tenant.id, parsed.data.type, parsed.data.payload, idempotencyKey],
+         RETURNING id, tenant_id, type, payload, idempotency_key, status, created_at`,
+        [tenant.id, parsed.data.type, parsed.data.payload, key],
       );
       if (!inserted.rowCount) {
         const existing = await client.query<StoredEvent>(
-          `SELECT id, type, payload, idempotency_key, created_at
+          `SELECT id, tenant_id, type, payload, idempotency_key, status, created_at
            FROM events WHERE tenant_id = $1 AND idempotency_key = $2`,
-          [tenant.id, idempotencyKey],
+          [tenant.id, key],
         );
-        const row = existing.rows[0];
-        if (!row) throw new Error('Conflicting event could not be loaded');
-        event = row;
+        event = existing.rows[0]!;
         created = false;
       } else {
-        const row = inserted.rows[0];
-        if (!row) throw new Error('Inserted event id is missing');
-        event = row;
+        event = inserted.rows[0]!;
         const deliveries = await client.query<{ id: string }>(
           `INSERT INTO deliveries (event_id, endpoint_id)
            SELECT $1, id FROM endpoints
            WHERE tenant_id = $2 AND active = true
+             AND ('*' = ANY(event_types) OR $3 = ANY(event_types))
            RETURNING id`,
-          [event.id, tenant.id],
+          [event.id, tenant.id, event.type],
         );
-        deliveryIds = deliveries.rows.map((delivery) => delivery.id);
+        deliveryIds = deliveries.rows.map((row) => row.id);
       }
       await client.query('COMMIT');
     } catch (error) {
@@ -249,82 +577,159 @@ export function createApp(): FastifyInstance {
       try {
         await Promise.all(deliveryIds.map((id) => enqueueDelivery(id)));
       } catch (error) {
-        request.log.error(
-          { err: error, eventId: event.id },
-          'Failed to enqueue deliveries',
-        );
-        return reply.code(503).send({
-          error: 'Event accepted but delivery scheduling is delayed',
-          event_id: event.id,
-        });
+        request.log.error({ err: error, eventId: event.id }, 'Failed to enqueue deliveries');
+        return reply.code(503).send({ error: 'Event accepted but scheduling is delayed', event_id: event.id });
       }
     }
     return reply.code(created ? 202 : 200).send({ ...event, created });
   });
 
+  app.get('/v1/events', async (request, reply) => {
+    const parsedQuery = eventListQuerySchema.safeParse(request.query);
+    if (!parsedQuery.success) return validationError(reply, parsedQuery.error);
+    const tenant = requireTenant(request);
+    const values: unknown[] = [tenant.id];
+    const conditions = ['tenant_id = $1'];
+    if (parsedQuery.data.status) {
+      values.push(parsedQuery.data.status);
+      conditions.push(`status = $${values.length}`);
+    }
+    const whereClause = conditions.join(' AND ');
+    const [count, result] = await Promise.all([
+      pool.query<{ total: string }>(
+        `SELECT count(*)::text AS total FROM events WHERE ${whereClause}`,
+        values,
+      ),
+      pool.query(
+        `SELECT id, type, payload, idempotency_key, status, created_at
+         FROM events WHERE ${whereClause}
+         ORDER BY created_at DESC
+         LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+        [...values, parsedQuery.data.limit, parsedQuery.data.offset],
+      ),
+    ]);
+    return {
+      events: result.rows,
+      total: Number(count.rows[0]?.total ?? 0),
+      limit: parsedQuery.data.limit,
+      offset: parsedQuery.data.offset,
+    };
+  });
+
   app.get('/v1/events/:id', async (request, reply) => {
-    const parsedParams = paramsSchema.safeParse(request.params);
-    if (!parsedParams.success)
-      return validationError(reply, parsedParams.error);
+    const parsed = paramsSchema.safeParse(request.params);
+    if (!parsed.success) return validationError(reply, parsed.error);
     const tenant = requireTenant(request);
     const result = await pool.query(
-      `SELECT id, type, payload, idempotency_key, created_at
+      `SELECT id, type, payload, idempotency_key, status, created_at
        FROM events WHERE id = $1 AND tenant_id = $2`,
-      [parsedParams.data.id, tenant.id],
+      [parsed.data.id, tenant.id],
     );
     if (!result.rowCount) return reply.code(404).send({ error: 'Not found' });
     return result.rows[0];
   });
 
+  app.get('/v1/deliveries', async (request, reply) => {
+    const parsedQuery = deliveryListQuerySchema.safeParse(request.query);
+    if (!parsedQuery.success) return validationError(reply, parsedQuery.error);
+    const tenant = requireTenant(request);
+    const values: unknown[] = [tenant.id];
+    const conditions = ['e.tenant_id = $1'];
+    if (parsedQuery.data.status) {
+      values.push(parsedQuery.data.status);
+      conditions.push(`d.status = $${values.length}`);
+    }
+    if (parsedQuery.data.event_id) {
+      values.push(parsedQuery.data.event_id);
+      conditions.push(`d.event_id = $${values.length}`);
+    }
+    if (parsedQuery.data.endpoint_id) {
+      values.push(parsedQuery.data.endpoint_id);
+      conditions.push(`d.endpoint_id = $${values.length}`);
+    }
+    const whereClause = conditions.join(' AND ');
+    const [count, result] = await Promise.all([
+      pool.query<{ total: string }>(
+        `SELECT count(*)::text AS total
+         FROM deliveries d
+         JOIN events e ON e.id = d.event_id
+         WHERE ${whereClause}`,
+        values,
+      ),
+      pool.query(
+        `SELECT d.id, d.event_id, d.endpoint_id, d.status, d.attempt_count,
+                d.next_attempt_at, d.last_status_code, d.last_error
+         FROM deliveries d
+         JOIN events e ON e.id = d.event_id
+         WHERE ${whereClause}
+         ORDER BY d.created_at DESC, d.id
+         LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+        [...values, parsedQuery.data.limit, parsedQuery.data.offset],
+      ),
+    ]);
+    return {
+      deliveries: result.rows,
+      total: Number(count.rows[0]?.total ?? 0),
+      limit: parsedQuery.data.limit,
+      offset: parsedQuery.data.offset,
+    };
+  });
+
   app.get('/v1/deliveries/:id', async (request, reply) => {
-    const parsedParams = paramsSchema.safeParse(request.params);
-    if (!parsedParams.success)
-      return validationError(reply, parsedParams.error);
+    const parsed = paramsSchema.safeParse(request.params);
+    if (!parsed.success) return validationError(reply, parsed.error);
     const tenant = requireTenant(request);
     const delivery = await pool.query(
       `SELECT d.id, d.event_id, d.endpoint_id, d.status, d.attempt_count,
               d.next_attempt_at, d.last_status_code, d.last_error
-       FROM deliveries d JOIN events e ON e.id = d.event_id
+       FROM deliveries d
+       JOIN events e ON e.id = d.event_id
        WHERE d.id = $1 AND e.tenant_id = $2`,
-      [parsedParams.data.id, tenant.id],
+      [parsed.data.id, tenant.id],
     );
     if (!delivery.rowCount) return reply.code(404).send({ error: 'Not found' });
     const attempts = await pool.query(
       `SELECT id, attempted_at, status_code, latency_ms, error
-       FROM delivery_attempts WHERE delivery_id = $1 ORDER BY attempted_at`,
-      [parsedParams.data.id],
+       FROM delivery_attempts
+       WHERE delivery_id = $1
+       ORDER BY attempted_at`,
+      [parsed.data.id],
     );
     return { ...delivery.rows[0], attempts: attempts.rows };
   });
 
-  app.post('/v1/deliveries/:id/replay', async (request, reply) => {
-    const parsedParams = paramsSchema.safeParse(request.params);
-    if (!parsedParams.success)
-      return validationError(reply, parsedParams.error);
+  app.get('/v1/stats', async (request) => {
     const tenant = requireTenant(request);
-    const revived = await pool.query<{ id: string }>(
-      `UPDATE deliveries d SET status = 'pending', attempt_count = 0,
-              next_attempt_at = NULL, last_status_code = NULL, last_error = NULL
-       FROM events e
-       WHERE d.id = $1 AND d.event_id = e.id AND e.tenant_id = $2
-         AND d.status = 'dead'
-       RETURNING d.id`,
-      [parsedParams.data.id, tenant.id],
+    const result = await pool.query<{ total: string; successful: string; failed: string; pending: string }>(
+      `WITH tenant_events AS (
+         SELECT id, status FROM events WHERE tenant_id = $1
+       )
+       SELECT
+         count(*)::text AS total,
+         count(*) FILTER (WHERE status = 'delivered')::text AS successful,
+         count(*) FILTER (WHERE status = 'failed')::text AS failed,
+         count(*) FILTER (WHERE status IN ('pending', 'processing'))::text AS pending
+       FROM tenant_events`,
+      [tenant.id],
     );
-    const delivery = revived.rows[0];
-    if (!delivery)
-      return reply.code(409).send({ error: 'Delivery is not replayable' });
-    await enqueueDelivery(delivery.id);
-    return reply.code(202).send({ id: delivery.id, status: 'pending' });
+    const row = result.rows[0];
+    return {
+      totalEvents: Number(row?.total ?? 0),
+      successful: Number(row?.successful ?? 0),
+      failed: Number(row?.failed ?? 0),
+      pending: Number(row?.pending ?? 0),
+    };
   });
 
-  app.get('/metrics', async (_request, reply) => {
+  app.get('/metrics', async (request, reply) => {
+    const tenant = requireTenant(request);
     const [events, statuses, counts] = await Promise.all([
-      pool.query<{ count: string }>(
-        'SELECT count(*)::text AS count FROM events',
-      ),
+      pool.query<{ count: string }>('SELECT count(*)::text AS count FROM events WHERE tenant_id = $1', [tenant.id]),
       pool.query<{ status: string; count: string }>(
-        'SELECT status, count(*)::text AS count FROM deliveries GROUP BY status',
+        `SELECT d.status, count(*)::text AS count
+         FROM deliveries d JOIN events e ON e.id = d.event_id
+         WHERE e.tenant_id = $1 GROUP BY d.status`,
+        [tenant.id],
       ),
       deliveriesQueue.getJobCounts('waiting', 'active', 'delayed'),
     ]);
@@ -334,18 +739,15 @@ export function createApp(): FastifyInstance {
       `events_ingested ${events.rows[0]?.count ?? '0'}`,
       '# HELP deliveries_by_status Deliveries grouped by status',
       '# TYPE deliveries_by_status gauge',
-      ...['pending', 'delivered', 'dead'].map((status) => {
-        const count =
-          statuses.rows.find((row) => row.status === status)?.count ?? '0';
+      ...['pending', 'processing', 'delivered', 'failed', 'dead'].map((status) => {
+        const count = statuses.rows.find((row) => row.status === status)?.count ?? '0';
         return `deliveries_by_status{status="${status}"} ${count}`;
       }),
       '# HELP delivery_queue_depth BullMQ delivery jobs waiting, active, or delayed',
       '# TYPE delivery_queue_depth gauge',
       `delivery_queue_depth ${(counts.waiting ?? 0) + (counts.active ?? 0) + (counts.delayed ?? 0)}`,
     ];
-    return reply
-      .type('text/plain; version=0.0.4; charset=utf-8')
-      .send(`${lines.join('\n')}\n`);
+    return reply.type('text/plain; version=0.0.4; charset=UTF-8').send(`${lines.join('\n')}\n`);
   });
 
   return app;

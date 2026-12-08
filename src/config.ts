@@ -15,7 +15,8 @@ const envSchema = z.object({
   RETRY_ATTEMPTS: z.coerce.number().int().min(1).default(8),
   RETRY_BASE_MS: z.coerce.number().int().min(1).default(10_000),
   RETRY_MAX_MS: z.coerce.number().int().min(1).default(21_600_000),
-  SWEEPER_INTERVAL_MS: z.coerce.number().int().min(100).default(30_000),
+  JWT_SECRET: z.string().min(32),
+  JWT_EXPIRES_IN: z.string().default('24h'),
   NODE_ENV: z
     .enum(['development', 'test', 'production'])
     .default('development'),
