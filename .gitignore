@@ -1,0 +1,7 @@
+node_modules/
+dist/
+coverage/
+.env
+loadtest/tenants.json
+.DS_Store
+npm-debug.log*
