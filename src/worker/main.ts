@@ -6,6 +6,7 @@ import { config } from '../config.js';
 import { closeDatabase } from '../lib/db.js';
 import { calculateBackoffMs } from '../lib/backoff.js';
 import { closeRedis } from '../lib/redis.js';
+import { startPendingDeliverySweeper } from '../lib/sweeper.js';
 import {
   deliveryJobDataSchema,
   markDeliveryExhausted,
@@ -36,6 +37,8 @@ const worker = new Worker<DeliveryJobData>(
   },
 );
 
+const sweeper = startPendingDeliverySweeper(5_000, logger);
+
 void worker
   .waitUntilReady()
   .catch((error: unknown) => {
@@ -64,6 +67,7 @@ async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.info({ signal }, 'Stopping delivery worker');
+  sweeper.stop();
   await worker.close();
   await Promise.all([closeDatabase(), closeRedis(), workerRedis.quit()]);
 }

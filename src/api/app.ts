@@ -585,7 +585,10 @@ export function createApp(): FastifyInstance {
         await Promise.all(deliveryIds.map((id) => enqueueDelivery(id)));
       } catch (error) {
         request.log.error({ err: error, eventId: event.id }, 'Failed to enqueue deliveries');
-        return reply.code(503).send({ error: 'Event accepted but scheduling is delayed', event_id: event.id });
+        return reply.code(503).send({
+          error: 'Event accepted, but delivery scheduling failed and will be retried',
+          event_id: event.id,
+        });
       }
     }
     return reply.code(created ? 202 : 200).send({ ...event, created });

@@ -569,6 +569,7 @@ describe('webhook service integration', () => {
         .set('Idempotency-Key', 'queue-failure-event')
         .send({ type: 'queue.failure', payload: {} });
       expect(event.status).toBe(503);
+      expect(event.body.error).toMatch(/accepted.*retry/i);
       expect(Date.now() - started).toBeLessThan(4_000);
       const committed = await runtime.pool.query(
         'SELECT 1 FROM events WHERE id = $1',
@@ -577,6 +578,47 @@ describe('webhook service integration', () => {
       expect(committed.rowCount).toBe(1);
     } finally {
       add.mockRestore();
+    }
+  });
+
+  it('sweeps overdue pending deliveries without duplicate jobs', async () => {
+    const account = await register('sweeper@example.com', 'Sweeper Org');
+    await request(apiUrl)
+      .post('/v1/endpoints')
+      .set('Authorization', `Bearer ${account.token}`)
+      .send({ url: `${receiverUrl}/sweeper`, eventTypes: ['*'] });
+    await worker.pause();
+
+    try {
+      const event = await request(apiUrl)
+        .post('/v1/events')
+        .set('Authorization', `Bearer ${account.token}`)
+        .set('Idempotency-Key', 'sweeper-event')
+        .send({ type: 'sweeper.test', payload: {} });
+      expect(event.status).toBe(202);
+      const delivery = (await runtime.pool.query<{ id: string }>(
+        'SELECT id FROM deliveries WHERE event_id = $1',
+        [event.body.id],
+      )).rows[0];
+      expect(delivery).toBeTruthy();
+
+      await runtime.pool.query(
+        `UPDATE deliveries
+         SET status = 'pending', next_attempt_at = now() - interval '1 minute'
+         WHERE id = $1`,
+        [delivery!.id],
+      );
+      const redisModule = await import('../src/lib/redis.js');
+      const existing = await redisModule.deliveriesQueue.getJob(delivery!.id);
+      if (existing) await existing.remove();
+
+      const { sweepPendingDeliveries } =
+        await import('../src/lib/sweeper.js');
+      expect(await sweepPendingDeliveries()).toBe(1);
+      expect(await sweepPendingDeliveries()).toBe(0);
+      expect(await redisModule.deliveriesQueue.getJob(delivery!.id)).toBeTruthy();
+    } finally {
+      await worker.resume();
     }
   });
 

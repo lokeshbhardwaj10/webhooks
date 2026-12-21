@@ -215,10 +215,10 @@ must be running. GitHub Actions runs lint, typecheck, tests, and a Docker build.
 
 ## Trade-offs and what I'd do next
 
-- There is no sweeper to recover the gap between committing an event and
-  enqueueing its deliveries. If queueing times out, the API returns `503` after
-  the event is already committed; that event may remain pending until an
-  outbox/reconciler is added.
+- A periodic sweeper re-enqueues overdue `pending` deliveries if queueing fails
+  after the database commit. Queue job IDs are delivery IDs, so reconciliation
+  does not create duplicate BullMQ jobs. If queueing times out, the API returns
+  `503` with the committed event ID and the sweeper retries scheduling.
 - Ingestion uses tenant-scoped JWTs instead of dedicated per-tenant API keys;
   I would add revocable API keys with scoped permissions.
 - Dead-letter is a database state with attempt history but no replay operation;
