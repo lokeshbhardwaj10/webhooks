@@ -4,7 +4,7 @@ import { config } from './config.js';
 import { closeDatabase } from './lib/db.js';
 import { closeRedis } from './lib/redis.js';
 
-const app = createApp();
+const app = await createApp();
 
 try {
   await app.listen({ host: config.HOST, port: config.PORT });

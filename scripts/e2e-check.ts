@@ -884,7 +884,7 @@ async function runChecks(): Promise<void> {
     const metrics = await request('/metrics', { headers: authHeaders(userA.token) });
     assert(metrics.status === 200 && metrics.text.length > 0, '/metrics did not return content');
     const docs = await request('/docs');
-    assert(docs.status === 200 && /<html|<!doctype html/i.test(docs.text) && /Webhook Delivery Service API/.test(docs.text), '/docs did not render readable HTML');
+    assert(docs.status === 200 && /<html|<!doctype html/i.test(docs.text) && /swagger/i.test(docs.text), '/docs did not render Swagger UI');
     const specResponse = await request('/docs/json');
     assert(specResponse.status === 200, '/docs/json failed');
     const spec = specResponse.json();

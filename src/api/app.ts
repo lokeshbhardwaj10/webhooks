@@ -5,6 +5,7 @@ import Fastify, {
   type FastifyRequest,
 } from 'fastify';
 import swagger from '@fastify/swagger';
+import swaggerUi from '@fastify/swagger-ui';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
@@ -100,6 +101,79 @@ const deliveryListQuerySchema = paginationQuerySchema.extend({
   endpoint_id: z.string().uuid().optional(),
 });
 
+const errorResponseSchema = {
+  type: 'object',
+  properties: {
+    error: { type: 'string' },
+  },
+  required: ['error'],
+};
+
+const idParamsSchema = {
+  type: 'object',
+  properties: {
+    id: { type: 'string', format: 'uuid' },
+  },
+  required: ['id'],
+};
+
+const registerBodySchema = {
+  type: 'object',
+  required: ['email', 'password', 'organizationName'],
+  properties: {
+    email: { type: 'string', format: 'email', maxLength: 320 },
+    password: { type: 'string', minLength: 8, maxLength: 128 },
+    organizationName: { type: 'string', minLength: 1, maxLength: 200 },
+  },
+};
+
+const loginBodySchema = {
+  type: 'object',
+  required: ['email', 'password'],
+  properties: {
+    email: { type: 'string', format: 'email', maxLength: 320 },
+    password: { type: 'string', minLength: 1, maxLength: 128 },
+    organizationId: { type: 'string', format: 'uuid' },
+  },
+};
+
+const endpointBodyOpenApiSchema = {
+  type: 'object',
+  required: ['url', 'eventTypes'],
+  properties: {
+    url: { type: 'string', format: 'uri' },
+    eventTypes: {
+      type: 'array',
+      minItems: 1,
+      items: { type: 'string', minLength: 1, maxLength: 200 },
+    },
+    active: { type: 'boolean' },
+  },
+};
+
+const endpointUpdateOpenApiSchema = {
+  type: 'object',
+  minProperties: 1,
+  properties: {
+    url: { type: 'string', format: 'uri' },
+    eventTypes: {
+      type: 'array',
+      minItems: 1,
+      items: { type: 'string', minLength: 1, maxLength: 200 },
+    },
+    active: { type: 'boolean' },
+  },
+};
+
+const eventBodyOpenApiSchema = {
+  type: 'object',
+  required: ['type', 'payload'],
+  properties: {
+    type: { type: 'string', minLength: 1, maxLength: 200 },
+    payload: {},
+  },
+};
+
 function unauthorized(reply: FastifyReply, message = 'Unauthorized'): void {
   void reply.code(401).send({ error: message });
 }
@@ -119,7 +193,7 @@ function signToken(payload: AuthPayload): string {
   } as jwt.SignOptions);
 }
 
-export function createApp(): FastifyInstance {
+export async function createApp(): Promise<FastifyInstance> {
   const app = Fastify({
     logger: {
       level: config.LOG_LEVEL,
@@ -133,148 +207,32 @@ export function createApp(): FastifyInstance {
   app.decorateRequest('tenant', null);
   app.decorateRequest('auth', null);
 
-  app.register(swagger, {
+  await app.register(swagger, {
     openapi: {
       info: {
         title: 'Webhook Delivery Service',
         description: 'Multi-tenant webhook ingestion and delivery API',
         version: '1.0.0',
       },
-    },
-  });
-  app.get('/docs', async (_request, reply) =>
-    reply.type('text/html').send(`<!doctype html>
-<html>
-  <head><title>Webhook Delivery Service API</title></head>
-  <body>
-    <h1>Webhook Delivery Service API</h1>
-    <p><a href="/docs/json">OpenAPI JSON</a></p>
-  </body>
-</html>`),
-  );
-  app.get('/docs/json', async () => ({
-      openapi: '3.0.3',
-      info: {
-        title: 'Webhook Delivery Service',
-        description: 'Multi-tenant webhook ingestion and delivery API',
-        version: '1.0.0',
-      },
-      paths: {
-        '/docs': {
-          get: { summary: 'API documentation', security: [] },
-        },
-        '/docs/json': {
-          get: { summary: 'OpenAPI specification', security: [] },
-        },
-        '/': {
-          get: { summary: 'Service metadata', security: [] },
-        },
-        '/v1/auth/register': {
-          post: {
-            summary: 'Register user and organization',
-            security: [],
-          },
-        },
-        '/v1/auth/login': {
-          post: { summary: 'Login and receive JWT', security: [] },
-        },
-        '/v1/organizations': { get: { summary: 'List organizations' } },
-        '/v1/endpoints': {
-          get: { summary: 'List endpoints' },
-          post: { summary: 'Create endpoint' },
-        },
-        '/v1/endpoints/{id}': {
-          get: { summary: 'Get endpoint' },
-          patch: { summary: 'Update endpoint' },
-          delete: { summary: 'Delete endpoint' },
-        },
-        '/v1/events': {
-          get: {
-            summary: 'List events',
-            parameters: [
-              {
-                name: 'status',
-                in: 'query',
-                required: false,
-                schema: {
-                  type: 'string',
-                  enum: ['pending', 'processing', 'delivered', 'failed'],
-                },
-              },
-              {
-                name: 'limit',
-                in: 'query',
-                required: false,
-                schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
-              },
-              {
-                name: 'offset',
-                in: 'query',
-                required: false,
-                schema: { type: 'integer', minimum: 0, default: 0 },
-              },
-            ],
-          },
-          post: { summary: 'Ingest event' },
-        },
-        '/v1/events/{id}': { get: { summary: 'Get event' } },
-        '/v1/deliveries': {
-          get: {
-            summary: 'List deliveries',
-            parameters: [
-              {
-                name: 'status',
-                in: 'query',
-                required: false,
-                schema: {
-                  type: 'string',
-                  enum: ['pending', 'processing', 'delivered', 'failed', 'dead'],
-                },
-              },
-              {
-                name: 'event_id',
-                in: 'query',
-                required: false,
-                schema: { type: 'string', format: 'uuid' },
-              },
-              {
-                name: 'endpoint_id',
-                in: 'query',
-                required: false,
-                schema: { type: 'string', format: 'uuid' },
-              },
-              {
-                name: 'limit',
-                in: 'query',
-                required: false,
-                schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
-              },
-              {
-                name: 'offset',
-                in: 'query',
-                required: false,
-                schema: { type: 'integer', minimum: 0, default: 0 },
-              },
-            ],
-          },
-        },
-        '/v1/deliveries/{id}': { get: { summary: 'Get delivery and attempts' } },
-        '/v1/stats': { get: { summary: 'Tenant event statistics' } },
-        '/healthz': {
-          get: { summary: 'Health check', security: [] },
-        },
-        '/metrics': {
-          get: { summary: 'Tenant Prometheus metrics' },
-        },
-      },
       components: {
         securitySchemes: {
-          bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
+          bearerAuth: {
+            type: 'http',
+            scheme: 'bearer',
+            bearerFormat: 'JWT',
+          },
         },
       },
       security: [{ bearerAuth: [] }],
-    }),
-  );
+    },
+  });
+  await app.register(swaggerUi, {
+    routePrefix: '/docs',
+    uiConfig: {
+      docExpansion: 'list',
+      deepLinking: true,
+    },
+  });
 
   app.addHook('preHandler', async (request, reply) => {
     if (
@@ -320,7 +278,23 @@ export function createApp(): FastifyInstance {
     }
   });
 
-  app.get('/', async () => ({
+  app.get('/', {
+    schema: {
+      summary: 'Service metadata',
+      security: [],
+      tags: ['system'],
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            service: { type: 'string' },
+            version: { type: 'string' },
+            links: { type: 'object', additionalProperties: { type: 'string' } },
+          },
+        },
+      },
+    },
+  }, async () => ({
     service: 'webhook-delivery-service',
     version: '1.0.0',
     links: {
@@ -334,7 +308,17 @@ export function createApp(): FastifyInstance {
     },
   }));
 
-  app.get('/healthz', async (_request, reply) => {
+  app.get('/healthz', {
+    schema: {
+      summary: 'Health check',
+      security: [],
+      tags: ['system'],
+      response: {
+        200: { type: 'object', properties: { status: { type: 'string' } } },
+        503: { type: 'object', properties: { status: { type: 'string' } } },
+      },
+    },
+  }, async (_request, reply) => {
     try {
       await pool.query('SELECT 1');
       await redis.ping();
@@ -345,7 +329,33 @@ export function createApp(): FastifyInstance {
     }
   });
 
-  app.post('/v1/auth/register', async (request, reply) => {
+  app.post('/v1/auth/register', {
+    schema: {
+      summary: 'Register user and organization',
+      security: [],
+      tags: ['authentication'],
+      body: registerBodySchema,
+      response: {
+        201: {
+          type: 'object',
+          required: ['token', 'tenant', 'user'],
+          properties: {
+            token: { type: 'string' },
+            tenant: {
+              type: 'object',
+              properties: { id: { type: 'string', format: 'uuid' }, name: { type: 'string' } },
+            },
+            user: {
+              type: 'object',
+              properties: { id: { type: 'string', format: 'uuid' }, email: { type: 'string', format: 'email' } },
+            },
+          },
+        },
+        400: errorResponseSchema,
+        409: errorResponseSchema,
+      },
+    },
+  }, async (request, reply) => {
     const parsed = registerSchema.safeParse(request.body);
     if (!parsed.success) return validationError(reply, parsed.error);
 
@@ -395,7 +405,29 @@ export function createApp(): FastifyInstance {
     }
   });
 
-  app.post('/v1/auth/login', async (request, reply) => {
+  app.post('/v1/auth/login', {
+    schema: {
+      summary: 'Login and receive JWT',
+      security: [],
+      tags: ['authentication'],
+      body: loginBodySchema,
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            token: { type: 'string' },
+            tenant: {
+              type: 'object',
+              properties: { id: { type: 'string', format: 'uuid' }, name: { type: 'string' } },
+            },
+          },
+        },
+        400: errorResponseSchema,
+        401: errorResponseSchema,
+        403: errorResponseSchema,
+      },
+    },
+  }, async (request, reply) => {
     const parsed = loginSchema.safeParse(request.body);
     if (!parsed.success) return validationError(reply, parsed.error);
 
@@ -440,7 +472,23 @@ export function createApp(): FastifyInstance {
     };
   });
 
-  app.get('/v1/organizations', async (request) => {
+  app.get('/v1/organizations', {
+    schema: {
+      summary: 'List organizations',
+      tags: ['organizations'],
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            organizations: {
+              type: 'array',
+              items: { type: 'object', properties: { id: { type: 'string', format: 'uuid' }, name: { type: 'string' } } },
+            },
+          },
+        },
+      },
+    },
+  }, async (request) => {
     const auth = request.auth;
     if (!auth) throw new Error('Authenticated user is unavailable');
     const result = await pool.query(
@@ -454,7 +502,28 @@ export function createApp(): FastifyInstance {
     return { organizations: result.rows };
   });
 
-  app.post('/v1/endpoints', async (request, reply) => {
+  app.post('/v1/endpoints', {
+    schema: {
+      summary: 'Create endpoint',
+      tags: ['endpoints'],
+      body: endpointBodyOpenApiSchema,
+      response: {
+        201: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            url: { type: 'string', format: 'uri' },
+            active: { type: 'boolean' },
+            event_types: { type: 'array', items: { type: 'string' } },
+            secret: { type: 'string' },
+            created_at: { type: 'string', format: 'date-time' },
+          },
+        },
+        400: errorResponseSchema,
+        401: errorResponseSchema,
+      },
+    },
+  }, async (request, reply) => {
     const parsed = endpointBodySchema.safeParse(request.body);
     if (!parsed.success) return validationError(reply, parsed.error);
     const tenant = requireTenant(request);
@@ -468,7 +537,20 @@ export function createApp(): FastifyInstance {
     return reply.code(201).send({ ...result.rows[0], secret });
   });
 
-  app.get('/v1/endpoints', async (request) => {
+  app.get('/v1/endpoints', {
+    schema: {
+      summary: 'List endpoints',
+      tags: ['endpoints'],
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            endpoints: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          },
+        },
+      },
+    },
+  }, async (request) => {
     const tenant = requireTenant(request);
     const result = await pool.query(
       `SELECT id, url, active, event_types, created_at
@@ -478,7 +560,9 @@ export function createApp(): FastifyInstance {
     return { endpoints: result.rows };
   });
 
-  app.get('/v1/endpoints/:id', async (request, reply) => {
+  app.get('/v1/endpoints/:id', {
+    schema: { summary: 'Get endpoint', tags: ['endpoints'], params: idParamsSchema, response: { 200: { type: 'object', additionalProperties: true }, 404: errorResponseSchema } },
+  }, async (request, reply) => {
     const parsed = paramsSchema.safeParse(request.params);
     if (!parsed.success) return validationError(reply, parsed.error);
     const tenant = requireTenant(request);
@@ -491,7 +575,28 @@ export function createApp(): FastifyInstance {
     return result.rows[0];
   });
 
-  app.patch('/v1/endpoints/:id', async (request, reply) => {
+  app.patch('/v1/endpoints/:id', {
+    schema: {
+      summary: 'Update endpoint',
+      tags: ['endpoints'],
+      params: idParamsSchema,
+      body: endpointUpdateOpenApiSchema,
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            url: { type: 'string', format: 'uri' },
+            active: { type: 'boolean' },
+            event_types: { type: 'array', items: { type: 'string' } },
+            created_at: { type: 'string', format: 'date-time' },
+          },
+        },
+        400: errorResponseSchema,
+        404: errorResponseSchema,
+      },
+    },
+  }, async (request, reply) => {
     const parsedParams = paramsSchema.safeParse(request.params);
     if (!parsedParams.success) return validationError(reply, parsedParams.error);
     const parsed = endpointUpdateSchema.safeParse(request.body);
@@ -517,7 +622,9 @@ export function createApp(): FastifyInstance {
     return result.rows[0];
   });
 
-  app.delete('/v1/endpoints/:id', async (request, reply) => {
+  app.delete('/v1/endpoints/:id', {
+    schema: { summary: 'Delete endpoint', tags: ['endpoints'], params: idParamsSchema, response: { 204: { type: 'null' }, 404: errorResponseSchema } },
+  }, async (request, reply) => {
     const parsed = paramsSchema.safeParse(request.params);
     if (!parsed.success) return validationError(reply, parsed.error);
     const tenant = requireTenant(request);
@@ -529,7 +636,48 @@ export function createApp(): FastifyInstance {
     return reply.code(204).send();
   });
 
-  app.post('/v1/events', async (request, reply) => {
+  app.post('/v1/events', {
+    schema: {
+      summary: 'Ingest event',
+      tags: ['events'],
+      headers: {
+        type: 'object',
+        required: ['idempotency-key'],
+        properties: {
+          'idempotency-key': { type: 'string', maxLength: 255 },
+        },
+      },
+      body: eventBodyOpenApiSchema,
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            type: { type: 'string' },
+            payload: {},
+            created: { type: 'boolean' },
+          },
+        },
+        202: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            type: { type: 'string' },
+            payload: {},
+            created: { type: 'boolean' },
+          },
+        },
+        400: errorResponseSchema,
+        503: {
+          type: 'object',
+          properties: {
+            error: { type: 'string' },
+            event_id: { type: 'string', format: 'uuid' },
+          },
+        },
+      },
+    },
+  }, async (request, reply) => {
     const idempotencyKey = request.headers['idempotency-key'];
     const key = Array.isArray(idempotencyKey) ? idempotencyKey[0] : idempotencyKey;
     if (!key || key.length > 255) {
@@ -594,7 +742,31 @@ export function createApp(): FastifyInstance {
     return reply.code(created ? 202 : 200).send({ ...event, created });
   });
 
-  app.get('/v1/events', async (request, reply) => {
+  app.get('/v1/events', {
+    schema: {
+      summary: 'List events',
+      tags: ['events'],
+      querystring: {
+        type: 'object',
+        properties: {
+          status: { type: 'string', enum: ['pending', 'processing', 'delivered', 'failed'] },
+          limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+          offset: { type: 'integer', minimum: 0, default: 0 },
+        },
+      },
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            events: { type: 'array', items: { type: 'object', additionalProperties: true } },
+            total: { type: 'integer' },
+            limit: { type: 'integer' },
+            offset: { type: 'integer' },
+          },
+        },
+      },
+    },
+  }, async (request, reply) => {
     const parsedQuery = eventListQuerySchema.safeParse(request.query);
     if (!parsedQuery.success) return validationError(reply, parsedQuery.error);
     const tenant = requireTenant(request);
@@ -626,7 +798,9 @@ export function createApp(): FastifyInstance {
     };
   });
 
-  app.get('/v1/events/:id', async (request, reply) => {
+  app.get('/v1/events/:id', {
+    schema: { summary: 'Get event', tags: ['events'], params: idParamsSchema, response: { 200: { type: 'object', additionalProperties: true }, 404: errorResponseSchema } },
+  }, async (request, reply) => {
     const parsed = paramsSchema.safeParse(request.params);
     if (!parsed.success) return validationError(reply, parsed.error);
     const tenant = requireTenant(request);
@@ -639,7 +813,33 @@ export function createApp(): FastifyInstance {
     return result.rows[0];
   });
 
-  app.get('/v1/deliveries', async (request, reply) => {
+  app.get('/v1/deliveries', {
+    schema: {
+      summary: 'List deliveries',
+      tags: ['deliveries'],
+      querystring: {
+        type: 'object',
+        properties: {
+          status: { type: 'string', enum: ['pending', 'processing', 'delivered', 'failed', 'dead'] },
+          event_id: { type: 'string', format: 'uuid' },
+          endpoint_id: { type: 'string', format: 'uuid' },
+          limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+          offset: { type: 'integer', minimum: 0, default: 0 },
+        },
+      },
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            deliveries: { type: 'array', items: { type: 'object', additionalProperties: true } },
+            total: { type: 'integer' },
+            limit: { type: 'integer' },
+            offset: { type: 'integer' },
+          },
+        },
+      },
+    },
+  }, async (request, reply) => {
     const parsedQuery = deliveryListQuerySchema.safeParse(request.query);
     if (!parsedQuery.success) return validationError(reply, parsedQuery.error);
     const tenant = requireTenant(request);
@@ -685,7 +885,9 @@ export function createApp(): FastifyInstance {
     };
   });
 
-  app.get('/v1/deliveries/:id', async (request, reply) => {
+  app.get('/v1/deliveries/:id', {
+    schema: { summary: 'Get delivery and attempts', tags: ['deliveries'], params: idParamsSchema, response: { 200: { type: 'object', additionalProperties: true }, 404: errorResponseSchema } },
+  }, async (request, reply) => {
     const parsed = paramsSchema.safeParse(request.params);
     if (!parsed.success) return validationError(reply, parsed.error);
     const tenant = requireTenant(request);
@@ -708,7 +910,23 @@ export function createApp(): FastifyInstance {
     return { ...delivery.rows[0], attempts: attempts.rows };
   });
 
-  app.get('/v1/stats', async (request) => {
+  app.get('/v1/stats', {
+    schema: {
+      summary: 'Tenant event statistics',
+      tags: ['monitoring'],
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            totalEvents: { type: 'integer' },
+            successful: { type: 'integer' },
+            failed: { type: 'integer' },
+            pending: { type: 'integer' },
+          },
+        },
+      },
+    },
+  }, async (request) => {
     const tenant = requireTenant(request);
     const result = await pool.query<{ total: string; successful: string; failed: string; pending: string }>(
       `WITH tenant_events AS (
@@ -731,7 +949,17 @@ export function createApp(): FastifyInstance {
     };
   });
 
-  app.get('/metrics', async (request, reply) => {
+  app.get('/metrics', {
+    schema: {
+      summary: 'Tenant Prometheus metrics',
+      tags: ['monitoring'],
+      produces: ['text/plain'],
+      response: {
+        200: { type: 'string' },
+        401: errorResponseSchema,
+      },
+    },
+  }, async (request, reply) => {
     const tenant = requireTenant(request);
     const [events, statuses, counts] = await Promise.all([
       pool.query<{ count: string }>('SELECT count(*)::text AS count FROM events WHERE tenant_id = $1', [tenant.id]),

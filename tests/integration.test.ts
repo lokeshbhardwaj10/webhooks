@@ -122,7 +122,7 @@ describe('webhook service integration', () => {
     const redisModule = await import('../src/lib/redis.js');
     const migrationsModule = await import('../src/lib/migrations.js');
     runtime = {
-      app: appModule.createApp(),
+      app: await appModule.createApp(),
       pool: dbModule.pool,
       closeDatabase: dbModule.closeDatabase,
       closeRedis: redisModule.closeRedis,
@@ -219,9 +219,12 @@ describe('webhook service integration', () => {
   });
 
   it('loads Swagger docs and health endpoint', async () => {
-    expect((await request(apiUrl).get('/docs')).status).toBeLessThan(400);
+    const ui = await request(apiUrl).get('/docs');
+    expect(ui.status).toBe(200);
+    expect(ui.text).toMatch(/swagger/i);
     const docs = await request(apiUrl).get('/docs/json');
     expect(docs.status).toBe(200);
+    expect(docs.body.openapi).toMatch(/^3\./);
     for (const path of [
       '/',
       '/healthz',
@@ -237,6 +240,12 @@ describe('webhook service integration', () => {
     }
     expect(docs.body.paths['/v1/auth/register'].post.security).toEqual([]);
     expect(docs.body.paths['/v1/auth/login'].post.security).toEqual([]);
+    expect(docs.body.paths['/v1/auth/register'].post.requestBody).toBeTruthy();
+    expect(docs.body.paths['/v1/auth/register'].post.responses['201']).toBeTruthy();
+    expect(docs.body.paths['/v1/endpoints'].post.requestBody).toBeTruthy();
+    expect(docs.body.paths['/v1/endpoints'].post.responses['201']).toBeTruthy();
+    expect(docs.body.paths['/v1/events'].post.requestBody).toBeTruthy();
+    expect(docs.body.paths['/v1/events'].post.responses['202']).toBeTruthy();
     expect(docs.body.paths['/v1/events'].get.parameters.map(
       (parameter: { name: string }) => parameter.name,
     )).toEqual(['status', 'limit', 'offset']);

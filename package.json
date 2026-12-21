@@ -23,6 +23,7 @@
   },
   "dependencies": {
     "@fastify/swagger": "^9.9.5",
+    "@fastify/swagger-ui": "^6.1.5",
     "bcrypt": "^6.0.0",
     "bullmq": "^5.34.10",
     "dotenv": "^18.0.10",
