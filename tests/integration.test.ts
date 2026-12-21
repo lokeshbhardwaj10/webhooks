@@ -110,6 +110,8 @@ describe('webhook service integration', () => {
     process.env.DATABASE_URL = postgres.getConnectionUri();
     process.env.REDIS_URL = `redis://${redisContainer.getHost()}:${redisContainer.getMappedPort(6379)}`;
     process.env.JWT_SECRET = 'integration-test-jwt-secret-32chars';
+    process.env.NODE_ENV = 'test';
+    process.env.ALLOW_LOCAL_ENDPOINTS = 'true';
     process.env.RETRY_BASE_MS = '20';
     process.env.RETRY_MAX_MS = '100';
     process.env.RETRY_ATTEMPTS = '3';
@@ -148,7 +150,11 @@ describe('webhook service integration', () => {
             : pathCount === 1 && firstResponseStatusByPath[path]
               ? firstResponseStatusByPath[path]
               : responseStatusByPath[path] ?? 200;
-        response.writeHead(status).end(status >= 400 ? 'failed' : 'ok');
+        if (status >= 300 && status < 400) {
+          response.writeHead(status, { location: `${receiverUrl}/redirect-target` }).end();
+        } else {
+          response.writeHead(status).end(status >= 400 ? 'failed' : 'ok');
+        }
       });
     });
     await new Promise<void>((resolve) => receiver.listen(0, '127.0.0.1', resolve));
@@ -620,6 +626,32 @@ describe('webhook service integration', () => {
     } finally {
       await worker.resume();
     }
+  });
+
+  it('does not follow redirects', async () => {
+    const account = await register('redirect@example.com', 'Redirect Org');
+    responseStatusByPath['/redirect'] = 302;
+    const endpoint = await request(apiUrl)
+      .post('/v1/endpoints')
+      .set('Authorization', `Bearer ${account.token}`)
+      .send({ url: `${receiverUrl}/redirect`, eventTypes: ['*'] });
+    expect(endpoint.status).toBe(201);
+
+    const event = await request(apiUrl)
+      .post('/v1/events')
+      .set('Authorization', `Bearer ${account.token}`)
+      .set('Idempotency-Key', 'redirect-event')
+      .send({ type: 'redirect.test', payload: {} });
+    expect(event.status).toBe(202);
+    const delivery = (await runtime.pool.query<{ id: string }>(
+      'SELECT id FROM deliveries WHERE event_id = $1',
+      [event.body.id],
+    )).rows[0];
+    expect(delivery).toBeTruthy();
+
+    await waitForStatus(delivery!.id, ['dead']);
+    expect(pathRequestCounts.get('/redirect')).toBe(1);
+    expect(pathRequestCounts.get('/redirect-target')).toBeUndefined();
   });
 
   it('does not retry permanent 4xx and fails the event after another delivery succeeds', async () => {

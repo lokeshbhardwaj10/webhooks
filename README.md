@@ -55,7 +55,9 @@ npm run smoke
 
 The smoke command registers and logs in a fresh user, creates a local receiver
 endpoint, posts an event, and verifies both successful delivery and its single
-HTTP 200 attempt record.
+HTTP 200 attempt record. Local endpoints are blocked by default; set
+`ALLOW_LOCAL_ENDPOINTS=true` in development or test to run this smoke check
+against a loopback receiver.
 
 For a full runtime check against the running Docker Compose stack, start the
 stack with `docker compose up -d --build --wait`, then run `npm run e2e`. The
@@ -89,6 +91,7 @@ Configuration is validated at startup:
 | `RETRY_ATTEMPTS` | `8` | Total delivery attempts |
 | `RETRY_BASE_MS` | `10000` | Base retry delay |
 | `RETRY_MAX_MS` | `21600000` | Maximum retry delay |
+| `ALLOW_LOCAL_ENDPOINTS` | `false` | Permit loopback/private endpoints only in `development` or `test` |
 
 Keep secrets in `.env`; `.env.example` contains placeholders only.
 
@@ -226,3 +229,6 @@ must be running. GitHub Actions runs lint, typecheck, tests, and a Docker build.
 - Delivery is at-least-once, so receivers should deduplicate using `webhook-id`.
 - Retries and scheduling are intentionally simple rather than sharded or
   managed for per-tenant fairness.
+- Endpoint deliveries validate resolved IPv4 and IPv6 addresses and reject
+  loopback, private, and link-local targets unless local endpoints are explicitly
+  enabled in development or test. Deliveries do not follow redirects.

@@ -4,6 +4,68 @@ import { config } from '../config.js';
 import { pool } from '../lib/db.js';
 import { calculateBackoffMs } from '../lib/backoff.js';
 import { sign } from '../lib/signing.js';
+import {
+  isDeliveryAddressAllowed,
+  validateDeliveryHostname,
+} from '../lib/ssrf.js';
+import http from 'node:http';
+import https from 'node:https';
+import { lookup } from 'node:dns';
+
+interface DeliveryResponse {
+  status: number;
+  getHeader(name: string): string | null;
+}
+
+async function postDelivery(
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+): Promise<DeliveryResponse> {
+  const endpoint = new URL(url);
+  await validateDeliveryHostname(endpoint.hostname);
+  const transport = endpoint.protocol === 'https:' ? https : http;
+
+  return new Promise((resolve, reject) => {
+    const request = transport.request(
+      endpoint,
+      {
+        method: 'POST',
+        headers,
+        timeout: 8000,
+        lookup: (hostname, _options, callback) => {
+          lookup(hostname, { all: true, verbatim: true }, (error, addresses) => {
+            if (error) {
+              callback(error, '', 0);
+              return;
+            }
+            const allowed = addresses.find((address) =>
+              isDeliveryAddressAllowed(address.address),
+            );
+            if (!allowed) {
+              callback(new Error('Endpoint resolved to blocked addresses'), '', 0);
+              return;
+            }
+            callback(null, allowed.address, allowed.family);
+          });
+        },
+      },
+      (response) => {
+        response.resume();
+        resolve({
+          status: response.statusCode ?? 0,
+          getHeader: (name) => {
+            const value = response.headers[name.toLowerCase()];
+            return typeof value === 'string' ? value : null;
+          },
+        });
+      },
+    );
+    request.once('timeout', () => request.destroy(new Error('Delivery request timed out')));
+    request.once('error', reject);
+    request.end(body);
+  });
+}
 
 export interface DeliveryJobData {
   deliveryId: string;
@@ -178,6 +240,7 @@ async function markDelivered(
   } finally {
     client.release();
   }
+
 }
 
 async function loadDelivery(
@@ -224,20 +287,20 @@ export async function processDelivery(
   });
   const timestamp = Math.floor(Date.now() / 1000);
   const startedAt = Date.now();
-  let response: Response | undefined;
+  let response: DeliveryResponse | undefined;
   let networkError: unknown;
   try {
-    response = await fetch(record.endpoint_url, {
-      method: 'POST',
-      headers: {
+    const deliveredResponse = await postDelivery(
+      record.endpoint_url,
+      {
         'content-type': 'application/json',
         'webhook-id': record.id,
         'webhook-timestamp': String(timestamp),
         'webhook-signature': sign(record.endpoint_secret, timestamp, body),
       },
       body,
-      signal: AbortSignal.timeout(8000),
-    });
+    );
+    response = deliveredResponse;
   } catch (error) {
     networkError = error;
   }
@@ -272,7 +335,7 @@ export async function processDelivery(
 
   const failure = `Receiver returned HTTP ${response.status}`;
   const retryHeader = retryAfterMs(
-    response.headers.get('retry-after'),
+    response.getHeader('retry-after'),
     Date.now(),
   );
   const backoffMs = calculateBackoffMs(attemptNumber);

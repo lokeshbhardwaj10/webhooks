@@ -13,6 +13,7 @@ services:
       RETRY_ATTEMPTS: ${RETRY_ATTEMPTS:-8}
       RETRY_BASE_MS: ${RETRY_BASE_MS:-10000}
       RETRY_MAX_MS: ${RETRY_MAX_MS:-21600000}
+      ALLOW_LOCAL_ENDPOINTS: ${ALLOW_LOCAL_ENDPOINTS:-false}
     extra_hosts:
       - 'host.docker.internal:host-gateway'
     ports:
@@ -36,6 +37,7 @@ services:
       RETRY_ATTEMPTS: ${RETRY_ATTEMPTS:-8}
       RETRY_BASE_MS: ${RETRY_BASE_MS:-10000}
       RETRY_MAX_MS: ${RETRY_MAX_MS:-21600000}
+      ALLOW_LOCAL_ENDPOINTS: ${ALLOW_LOCAL_ENDPOINTS:-false}
     extra_hosts:
       - 'host.docker.internal:host-gateway'
     depends_on:
