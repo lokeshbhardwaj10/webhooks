@@ -3,11 +3,12 @@ import { Worker, type BackoffStrategy } from 'bullmq';
 import { Redis } from 'ioredis';
 import pino from 'pino';
 import { config } from '../config.js';
-import { closeDatabase, pool } from '../lib/db.js';
+import { closeDatabase } from '../lib/db.js';
 import { calculateBackoffMs } from '../lib/backoff.js';
 import { closeRedis } from '../lib/redis.js';
 import {
   deliveryJobDataSchema,
+  markDeliveryExhausted,
   processDelivery,
   type DeliveryJobData,
 } from './delivery.js';
@@ -48,11 +49,7 @@ worker.on('failed', async (job, error) => {
   );
   if (job && job.attemptsMade >= config.RETRY_ATTEMPTS) {
     try {
-      await pool.query(
-        `UPDATE deliveries SET status = 'dead', next_attempt_at = NULL, last_error = $2
-         WHERE id = $1 AND status = 'pending'`,
-        [job.data.deliveryId, error.message.slice(0, 1000)],
-      );
+      await markDeliveryExhausted(job.data.deliveryId, error.message);
     } catch (databaseError) {
       logger.error(
         { err: databaseError },

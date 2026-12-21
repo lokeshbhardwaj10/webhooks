@@ -13,6 +13,8 @@ services:
       RETRY_ATTEMPTS: ${RETRY_ATTEMPTS:-8}
       RETRY_BASE_MS: ${RETRY_BASE_MS:-10000}
       RETRY_MAX_MS: ${RETRY_MAX_MS:-21600000}
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
     ports:
       - '${PORT:-3000}:3000'
     depends_on:
@@ -34,6 +36,8 @@ services:
       RETRY_ATTEMPTS: ${RETRY_ATTEMPTS:-8}
       RETRY_BASE_MS: ${RETRY_BASE_MS:-10000}
       RETRY_MAX_MS: ${RETRY_MAX_MS:-21600000}
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
     depends_on:
       postgres:
         condition: service_healthy

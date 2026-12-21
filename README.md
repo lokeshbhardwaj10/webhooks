@@ -57,6 +57,12 @@ The smoke command registers and logs in a fresh user, creates a local receiver
 endpoint, posts an event, and verifies both successful delivery and its single
 HTTP 200 attempt record.
 
+For a full runtime check against the running Docker Compose stack, start the
+stack with `docker compose up -d --build --wait`, then run `npm run e2e`. The
+check exercises the real API, worker, PostgreSQL, and Redis and restarts/stops
+services while testing recovery. It temporarily creates test data; clean up
+the local stack and its volumes afterward with `docker compose down -v`.
+
 For the full Docker stack:
 
 ```powershell
@@ -210,7 +216,9 @@ must be running. GitHub Actions runs lint, typecheck, tests, and a Docker build.
 ## Trade-offs and what I'd do next
 
 - There is no sweeper to recover the gap between committing an event and
-  enqueueing its deliveries; I would add a PostgreSQL-backed outbox/reconciler.
+  enqueueing its deliveries. If queueing times out, the API returns `503` after
+  the event is already committed; that event may remain pending until an
+  outbox/reconciler is added.
 - Ingestion uses tenant-scoped JWTs instead of dedicated per-tenant API keys;
   I would add revocable API keys with scoped permissions.
 - Dead-letter is a database state with attempt history but no replay operation;

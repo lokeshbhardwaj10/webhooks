@@ -5,6 +5,7 @@ import { GenericContainer } from 'testcontainers';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import type { FastifyInstance } from 'fastify';
 import request from 'supertest';
+import { jest } from '@jest/globals';
 import { z } from 'zod';
 
 interface Runtime {
@@ -124,7 +125,10 @@ describe('webhook service integration', () => {
       closeDatabase: dbModule.closeDatabase,
       closeRedis: redisModule.closeRedis,
     };
-    await migrationsModule.applyPendingMigrations(runtime.pool);
+    await Promise.all([
+      migrationsModule.applyPendingMigrations(runtime.pool),
+      migrationsModule.applyPendingMigrations(runtime.pool),
+    ]);
     await runtime.app.ready();
     apiUrl = await runtime.app.listen({ host: '127.0.0.1', port: 0 });
 
@@ -291,6 +295,21 @@ describe('webhook service integration', () => {
     expect(deleted.status).toBe(204);
   });
 
+  it('returns 400 for malformed and unsupported endpoint URLs', async () => {
+    const account = await register('invalid-endpoint@example.com', 'Invalid Endpoint Org');
+    const malformed = await request(apiUrl)
+      .post('/v1/endpoints')
+      .set('Authorization', `Bearer ${account.token}`)
+      .send({ url: 'not a URL', eventTypes: ['test'] });
+    const unsupported = await request(apiUrl)
+      .post('/v1/endpoints')
+      .set('Authorization', `Bearer ${account.token}`)
+      .send({ url: 'file:///etc/passwd', eventTypes: ['test'] });
+
+    expect(malformed.status).toBe(400);
+    expect(unsupported.status).toBe(400);
+  });
+
   it('validates events and preserves tenant-scoped idempotency', async () => {
     const account = await register('events@example.com', 'Events Org');
     const invalid = await request(apiUrl)
@@ -442,6 +461,123 @@ describe('webhook service integration', () => {
       [delivery!.id],
     );
     expect(attempts.rows.map((attempt) => attempt.status_code)).toEqual([500, 200]);
+  });
+
+  it('resumes a delivery left processing when the worker restarts', async () => {
+    const account = await register('worker-restart@example.com', 'Worker Restart Org');
+    const endpoint = await request(apiUrl)
+      .post('/v1/endpoints')
+      .set('Authorization', `Bearer ${account.token}`)
+      .send({ url: `${receiverUrl}/worker-restart`, eventTypes: ['*'] });
+    expect(endpoint.status).toBe(201);
+    await worker.pause();
+
+    try {
+      const event = await request(apiUrl)
+        .post('/v1/events')
+        .set('Authorization', `Bearer ${account.token}`)
+        .set('Idempotency-Key', 'worker-restart-event')
+        .send({ type: 'worker.restart', payload: {} });
+      expect(event.status).toBe(202);
+      const delivery = (await runtime.pool.query<{ id: string }>(
+        'SELECT id FROM deliveries WHERE event_id = $1',
+        [event.body.id],
+      )).rows[0];
+      expect(delivery).toBeTruthy();
+      await runtime.pool.query(
+        `UPDATE deliveries SET status = 'processing' WHERE id = $1`,
+        [delivery!.id],
+      );
+      await runtime.pool.query(
+        `UPDATE events SET status = 'processing' WHERE id = $1`,
+        [event.body.id],
+      );
+      const redisModule = await import('../src/lib/redis.js');
+      const job = await redisModule.deliveriesQueue.getJob(delivery!.id);
+      expect(job).toBeTruthy();
+      await (await import('../src/worker/delivery.js')).processDelivery(job!, console);
+      await waitForStatus(delivery!.id, ['delivered']);
+      expect(receiverCount).toBe(1);
+    } finally {
+      await worker.resume();
+    }
+  });
+
+  it('marks an exhausted processing delivery dead', async () => {
+    const account = await register('processing-dead@example.com', 'Processing Dead Org');
+    const endpoint = await request(apiUrl)
+      .post('/v1/endpoints')
+      .set('Authorization', `Bearer ${account.token}`)
+      .send({ url: `${receiverUrl}/processing-dead`, eventTypes: ['*'] });
+    expect(endpoint.status).toBe(201);
+
+    const event = await request(apiUrl)
+      .post('/v1/events')
+      .set('Authorization', `Bearer ${account.token}`)
+      .set('Idempotency-Key', 'processing-dead-event')
+      .send({ type: 'processing.dead', payload: {} });
+    expect(event.status).toBe(202);
+
+    const delivery = (await runtime.pool.query<{ id: string }>(
+      'SELECT id FROM deliveries WHERE event_id = $1',
+      [event.body.id],
+    )).rows[0];
+    expect(delivery).toBeTruthy();
+    await runtime.pool.query(
+      `UPDATE deliveries SET status = 'processing' WHERE id = $1`,
+      [delivery!.id],
+    );
+
+    const { markDeliveryExhausted } =
+      await import('../src/worker/delivery.js');
+    await markDeliveryExhausted(delivery!.id, 'Delivery exhausted');
+
+    await waitForStatus(delivery!.id, ['dead']);
+    await waitForEventStatus(event.body.id, 'failed');
+    const result = await runtime.pool.query<{
+      status: string;
+      next_attempt_at: Date | null;
+      last_error: string | null;
+    }>(
+      'SELECT status, next_attempt_at, last_error FROM deliveries WHERE id = $1',
+      [delivery!.id],
+    );
+    expect(result.rows[0]).toMatchObject({
+      status: 'dead',
+      next_attempt_at: null,
+      last_error: 'Delivery exhausted',
+    });
+  });
+
+  it('bounds Redis queue command retries so the API can report enqueue failure', async () => {
+    const redisModule = await import('../src/lib/redis.js');
+    expect(redisModule.redis.options.maxRetriesPerRequest).toBe(1);
+
+    const account = await register('queue-failure@example.com', 'Queue Failure Org');
+    await request(apiUrl)
+      .post('/v1/endpoints')
+      .set('Authorization', `Bearer ${account.token}`)
+      .send({ url: `${receiverUrl}/queue-failure`, eventTypes: ['*'] });
+    const add = jest.spyOn(redisModule.deliveriesQueue, 'add')
+      .mockImplementationOnce(() => new Promise<never>(() => {}));
+
+    try {
+      const started = Date.now();
+      const event = await request(apiUrl)
+        .post('/v1/events')
+        .set('Authorization', `Bearer ${account.token}`)
+        .set('Idempotency-Key', 'queue-failure-event')
+        .send({ type: 'queue.failure', payload: {} });
+      expect(event.status).toBe(503);
+      expect(Date.now() - started).toBeLessThan(4_000);
+      const committed = await runtime.pool.query(
+        'SELECT 1 FROM events WHERE id = $1',
+        [event.body.event_id],
+      );
+      expect(committed.rowCount).toBe(1);
+    } finally {
+      add.mockRestore();
+    }
   });
 
   it('does not retry permanent 4xx and fails the event after another delivery succeeds', async () => {

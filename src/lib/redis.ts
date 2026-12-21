@@ -2,8 +2,10 @@ import { Queue } from 'bullmq';
 import { Redis } from 'ioredis';
 import { config } from '../config.js';
 
+const enqueueTimeoutMs = 3_000;
+
 export const redis = new Redis(config.REDIS_URL, {
-  maxRetriesPerRequest: null,
+  maxRetriesPerRequest: 1,
 });
 
 export const deliveriesQueue = new Queue('deliveries', {
@@ -17,11 +19,24 @@ export const deliveriesQueue = new Queue('deliveries', {
 });
 
 export async function enqueueDelivery(deliveryId: string): Promise<void> {
-  await deliveriesQueue.add(
-    'deliver',
-    { deliveryId },
-    { jobId: deliveryId },
-  );
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      deliveriesQueue.add(
+        'deliver',
+        { deliveryId },
+        { jobId: deliveryId },
+      ),
+      new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(
+          () => reject(new Error('Delivery queue enqueue timed out')),
+          enqueueTimeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
 }
 
 export async function closeRedis(): Promise<void> {

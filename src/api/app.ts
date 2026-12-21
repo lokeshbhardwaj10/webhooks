@@ -52,11 +52,16 @@ const loginSchema = z.object({
   organizationId: z.string().uuid().optional(),
 });
 
+function isHttpUrl(value: string): boolean {
+  try {
+    return ['http:', 'https:'].includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
+}
+
 const endpointBodySchema = z.object({
-  url: z
-    .string()
-    .url()
-    .refine((value) => ['http:', 'https:'].includes(new URL(value).protocol)),
+  url: z.string().url().refine(isHttpUrl),
   eventTypes: z
     .array(z.string().trim().min(1).max(200))
     .min(1)
@@ -66,11 +71,7 @@ const endpointBodySchema = z.object({
 
 const endpointUpdateSchema = z
   .object({
-    url: z
-      .string()
-      .url()
-      .refine((value) => ['http:', 'https:'].includes(new URL(value).protocol))
-      .optional(),
+    url: z.string().url().refine(isHttpUrl).optional(),
     eventTypes: z.array(z.string().trim().min(1).max(200)).min(1).optional(),
     active: z.boolean().optional(),
   })
@@ -159,6 +160,12 @@ export function createApp(): FastifyInstance {
         version: '1.0.0',
       },
       paths: {
+        '/docs': {
+          get: { summary: 'API documentation', security: [] },
+        },
+        '/docs/json': {
+          get: { summary: 'OpenAPI specification', security: [] },
+        },
         '/': {
           get: { summary: 'Service metadata', security: [] },
         },

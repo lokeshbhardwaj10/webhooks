@@ -13,6 +13,7 @@
     "start:worker": "tsx src/worker/main.ts",
     "migrate": "tsx src/migrate.ts",
     "smoke": "tsx scripts/smoke.ts",
+    "e2e": "tsx scripts/e2e-check.ts",
     "db:up": "docker compose up -d --wait",
     "db:down": "docker compose down",
     "db:psql": "docker compose exec postgres psql -U postgres -d webhooks",

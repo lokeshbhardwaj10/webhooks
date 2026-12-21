@@ -70,11 +70,25 @@ async function setEventStatus(eventId: string): Promise<void> {
 
 async function markProcessing(record: DeliveryRecord): Promise<void> {
   await pool.query(
-    `UPDATE deliveries SET status = 'processing'
-     WHERE id = $1 AND status = 'pending'`,
+    `UPDATE deliveries SET status = 'processing', next_attempt_at = NULL
+     WHERE id = $1 AND status IN ('pending', 'processing')`,
     [record.id],
   );
   await setEventStatus(record.event_id);
+}
+
+export async function markDeliveryExhausted(
+  deliveryId: string,
+  failure: string,
+): Promise<void> {
+  const result = await pool.query<{ event_id: string }>(
+    `UPDATE deliveries
+     SET status = 'dead', next_attempt_at = NULL, last_error = $2
+     WHERE id = $1 AND status IN ('pending', 'processing')
+     RETURNING event_id`,
+    [deliveryId, failure.slice(0, 1000)],
+  );
+  if (result.rows[0]) await setEventStatus(result.rows[0].event_id);
 }
 
 function retryAfterMs(value: string | null, nowMs: number): number | undefined {
@@ -188,8 +202,10 @@ export async function processDelivery(
   logger: DeliveryLogger,
 ): Promise<void> {
   const record = await loadDelivery(job.data.deliveryId);
-  if (!record || record.status !== 'pending') return;
-  await markProcessing(record);
+  if (!record || ['delivered', 'dead', 'failed'].includes(record.status)) return;
+  if (record.status === 'pending' || record.status === 'processing') {
+    await markProcessing(record);
+  }
   if (!record.endpoint_active) {
     await pool.query(
       `UPDATE deliveries SET status = 'dead', last_error = 'Endpoint is inactive',
