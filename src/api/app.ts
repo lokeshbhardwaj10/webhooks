@@ -734,7 +734,7 @@ export async function createApp(): Promise<FastifyInstance> {
       } catch (error) {
         request.log.error({ err: error, eventId: event.id }, 'Failed to enqueue deliveries');
         return reply.code(503).send({
-          error: 'Event accepted, but delivery scheduling failed and will be retried',
+          error: 'Event accepted, but delivery scheduling failed and retry is pending',
           event_id: event.id,
         });
       }

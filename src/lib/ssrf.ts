@@ -8,10 +8,11 @@ function ipv4Number(address: string): number | undefined {
     parts.length !== 4 ||
     parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)
   ) return undefined;
-  return ((parts[0]! << 24) >>> 0)
+  return (((parts[0]! << 24) >>> 0)
     | ((parts[1]! << 16) >>> 0)
     | ((parts[2]! << 8) >>> 0)
-    | parts[3]!;
+    | parts[3]!)
+    >>> 0;
 }
 
 function isBlockedIpv4(address: string): boolean {
